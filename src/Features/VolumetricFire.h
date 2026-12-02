@@ -1,0 +1,162 @@
+#pragma once
+
+#include "Buffer.h"
+#include "Feature.h"
+
+#include <unordered_set>
+
+/**
+ * @brief Volumetric Fire: nearby fires drawn as ray-marched, animated 3D volumes instead of flat flame cards.
+ *
+ * A fire kind is a baked, looping volume (one BC7 3D texture per frame: flames, temperature and smoke density) plus a json
+ * of its size, frame rate and look, under Data\Shaders\VolumetricFire\<Kind>\. Each frame the loaded references whose
+ * model matches a kind are found near the camera; their flame cards (effect-shader geometry with the kind's flame texture)
+ * are hidden while the volume draws in their place, and shown again beyond the draw distance, so distant fires keep the
+ * mesh's own flames. The volumes are marched after the deferred composite, against the scene depth, and blended into the
+ * HDR main target (emission added, the scene behind dimmed by the smoke) before upscaling and post-processing.
+ */
+struct VolumetricFire : Feature
+{
+	virtual inline std::string GetName() override { return "Volumetric Fire"; }
+	virtual std::string GetDisplayName() override { return T("feature.volumetric_fire.name", "Volumetric Fire"); }
+	virtual inline std::string GetShortName() override { return "VolumetricFire"; }
+	virtual std::string_view GetCategory() const override { return FeatureCategories::kLighting; }
+	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
+	{
+		return {
+			T("feature.volumetric_fire.description", "Draws nearby fires as animated, ray-marched volumes of flame and smoke instead of flat flame cards."),
+			{ T("feature.volumetric_fire.key_feature_1", "Baked fire simulations played as looping 3D volumes"),
+				T("feature.volumetric_fire.key_feature_2", "Flame colour from temperature, self-shadowed smoke lit by the flames"),
+				T("feature.volumetric_fire.key_feature_3", "Distant fires keep their mesh flames") }
+		};
+	}
+
+	virtual void RestoreDefaultSettings() override;
+	virtual void LoadSettings(json& o_json) override;
+	virtual void SaveSettings(json& o_json) override;
+	virtual void DrawSettings() override;
+	virtual bool HasDebugSection() const override { return true; }
+	virtual void DrawDebugSection() override;
+
+	virtual void SetupResources() override;
+	virtual void ClearShaderCache() override;
+	virtual void GameReset() override;
+
+	/** @brief Finds the fires, hides their flame cards and draws their volumes; called after the deferred composite. */
+	void DrawFires();
+
+	struct Settings
+	{
+		bool Enabled = true;
+		float MaxDistance = 2500.0f;    // game units: fires beyond this keep their mesh flames
+		int Quality = 1;                // 0 low, 1 medium, 2 high: the march step
+		int MaxFires = 16;              // the nearest fires drawn
+		float Intensity = 0.15f;        // emission gain (all kinds)
+		float Highlight = 1.5f;         // the brightest a pixel of fire gets (max channel, soft): keeps the core yellow, not white
+		float SizeScale = 0.8f;         // the volume's size against the flame cards it replaces
+		int MaxSmallFires = 32;         // torches / sconces: a separate, cheaper budget
+		float SmallDistance = 1500.0f;  // torches farther than this keep their cards
+		float IndoorSmoke = 0.35f;      // the smoke's density indoors (a hall fills with a red curtain otherwise)
+		float TopFade = 0.55f;          // the box height (0..1) where the flames and smoke start fading out
+		bool HideFlameCards = true;     // hide the replaced flame cards while the volume draws
+	} settings;
+
+	// one fire kind: its frames and look, from Data\Shaders\VolumetricFire\<Kind>\<Kind>.json
+	struct Kind
+	{
+		std::string name;
+		std::vector<winrt::com_ptr<ID3D11ShaderResourceView>> frames;
+		float fps = 60.0f;
+		float3 sizeUnits = { 220.0f, 220.0f, 370.0f };  // box size at scale 1 (game units)
+		float3 originUnits = { 0.0f, 0.0f, 0.0f };      // box bottom-centre offset from the anchor (game units, at scale 1)
+		float refFlameRadius = 50.0f;                   // the flame cards' bound radius that maps to scale 1
+		float anchorDrop = 0.8f;                        // anchor = card bound centre - anchorDrop x radius (z)
+		bool line = false;                              // a piece of a line of fire: tiled along a long footprint (its Y axis)
+		bool isSmall = false;                           // a torch / sconce flame: sized by the flame's height, its own budget
+		float refFlameHeight = 33.0f;                   // small kinds: the visible flame's height (units) at scale 1
+		float refWidth = 40.0f;                         // line kinds: the flames' width (units) at scale 1
+		float3 resolution = { 64.0f, 64.0f, 128.0f };
+		float flamePeak = 1.0f, densityPeak = 1.0f;
+		float voxelCm = 1.0f;          // the source voxel (cm): the look's per-cm values
+		std::vector<float4> gradient;  // t, linear rgb
+		float4 p[8]{};                 // the look, packed as the shader's P0..P7
+	};
+
+	struct alignas(16) FireCB
+	{
+		float4 BoxCenter;  // xyz camera-relative bottom-centre of the box, w = yaw cos
+		float4 BoxSize;    // xyz size (game units), w = yaw sin
+		float4 VolRes;     // xyz voxels, w = source cm per game unit (at this fire's scale)
+		float4 Screen;     // xy dynamic-resolution size, zw 1 / that
+		float4 P[10];      // P8: x highlight limit, yzw tint; P9: x top fade start, y smoke scale, z/w fade at the y=0 / y=1 end
+		float4 Grad[16];
+		float4 Misc;  // x gradient stops, y frame index (debug), z show bounds, w noise frame
+	};
+	STATIC_ASSERT_ALIGNAS_16(FireCB);
+
+	// a fire reference found near the camera: its flame cards (found from the cards themselves - effect-shader geometry with
+	// a known flame texture, or a palette-mapped scrolling card named as a flame - never from a list of meshes) and the
+	// mapping data read off them
+	struct Tracked
+	{
+		RE::ObjectRefHandle ref;
+		// observers only - the game owns its scene graph: holding NiPointers kept an unloaded cell's 3D alive and its last
+		// release (and so its destruction) then ran inside our draw. Valid only while ref->Get3D() == root (Alive())
+		RE::NiAVObject* root = nullptr;  // the reference's 3D when found (a new 3D = found again)
+		std::vector<RE::NiAVObject*> cards;
+		uint32_t kind = 0;
+		float phase = 0.0f;                  // seconds: each fire starts at its own point of the loop
+		float speed = 1.0f;                  // from the cards' scroll controllers' frequency
+		float gain = 1.0f;                   // from the cards' emissive colour x scale
+		float3 tint = { 1.0f, 1.0f, 1.0f };  // the cards' emissive hue, lightly
+		bool tooSmall = false;               // torch / candle sized: drawn with a small kind if one is installed
+		bool hidden = false;
+		bool seen = false;
+	};
+
+	// the detection data (Data/Shaders/VolumetricFire/Detection.ini, optional): new fire meshes need no per-mod patch
+	struct Detection
+	{
+		std::vector<std::string> flameTextures = { "fireatlas", "gradflame" };                                // source / palette texture substrings
+		std::vector<std::string> ignore = { "magic/", "actors/", "weapons/" };                                // model substrings never treated as fire
+		std::vector<std::string> flameNames = { "flame", "fire" };                                            // shape / parent names for the scroller rule
+		std::vector<std::string> ignoreNames = { "glow", "coal", "ember", "smoke" };                          // never flames, whatever the rule
+		std::vector<std::string> ignoreTextures = { "vaportile", "smoke", "glow" };                           // haze / smoke / glow cards stay as they are
+		std::vector<std::string> smallPatterns = { "fireatlas06t", "torch", "candle", "lantern", "sconce" };  // torch-sized fires
+		bool scrollerRule = true;                                                                             // a palette-mapped effect card with a float controller and a flame name
+		float minFlameHeight = 40.0f;                                                                         // smaller fires (torches, candles) are logged, not drawn
+		float tileRatio = 1.8f;                                                                               // a footprint this many times longer than wide is tiled
+		int maxTiles = 6;
+		std::vector<std::pair<std::string, float2>> overrides;                           // texture substring -> (gain, speed)
+		std::vector<std::string> hearthPatterns = { "fireplace", "firepit", "hearth" };  // model substrings drawn with the line kind
+		float hearthRatio = 1.4f;                                                        // or a footprint this many times longer than tall
+		float smallHeightPerRadius = 0.85f;                                              // a single torch card's bound is its diagonal: the flame is this x its radius
+	} detection;
+
+	std::vector<Kind> kinds;
+	std::unordered_map<RE::FormID, Tracked> tracked;     // by reference FormID
+	std::unordered_map<RE::FormID, bool> baseHasFlames;  // base form -> its 3D carries flame cards (found once per base)
+	std::unordered_set<RE::FormID> logged;               // references already written to the log
+	uint32_t scanCountdown = 0;
+	double clockSeconds = 0.0;
+	int drawnLastFrame = 0;
+	bool kindsLoaded = false;
+
+	eastl::unique_ptr<ConstantBuffer> fireCB = nullptr;
+	winrt::com_ptr<ID3D11VertexShader> fireVS = nullptr;
+	winrt::com_ptr<ID3D11PixelShader> firePS = nullptr;
+	winrt::com_ptr<ID3D11SamplerState> volumeSampler = nullptr;
+	winrt::com_ptr<ID3D11BlendState> blendState = nullptr;
+	winrt::com_ptr<ID3D11RasterizerState> rasterState = nullptr;
+	winrt::com_ptr<ID3D11DepthStencilState> depthState = nullptr;
+
+private:
+	void LoadKinds();
+	void CompileShaders();
+	void ScanFires();
+	void SetCardsHidden(Tracked& a_fire, bool a_hidden);
+	static bool Alive(const Tracked& a_fire);
+	void UnhideAll();
+	void LoadDetection();
+	bool FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::string& a_found);
+};
