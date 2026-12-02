@@ -629,7 +629,10 @@ bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
 	fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
 	// a hearth (by model, or a footprint long against its height) burns the line kind when one is installed; the others the
 	// first round kind
-	const bool hearth = !fire.tooSmall && (ContainsAny(modelPath, detection.hearthPatterns) || fp.length > detection.hearthRatio * fp.height);
+	// (by footprint only when it is also long against its width: a near-square vanilla fire - fxfirewithembers02 in the
+	// Dragonsreach pit, 173 x 132 x 80 - is a campfire whose spheres are low, not a line, and a line is not capped to its wood)
+	const bool hearth = !fire.tooSmall && (ContainsAny(modelPath, detection.hearthPatterns) ||
+											  (fp.length > detection.hearthRatio * fp.height && fp.length > 1.5f * fp.width));
 	fire.kind = 0;
 	bool kindFound = false;
 	for (uint32_t k = 0; k < kinds.size(); k++) {
