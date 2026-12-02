@@ -3,6 +3,8 @@
 #include "Buffer.h"
 #include "Feature.h"
 
+#include <deque>
+#include <mutex>
 #include <unordered_set>
 
 /**
@@ -42,6 +44,7 @@ struct VolumetricFire : Feature
 	virtual void SetupResources() override;
 	virtual void ClearShaderCache() override;
 	virtual void GameReset() override;
+	virtual void DataLoaded() override;
 
 	/** @brief Finds the fires, hides their flame cards and draws their volumes; called after the deferred composite. */
 	void DrawFires();
@@ -112,7 +115,6 @@ struct VolumetricFire : Feature
 		float3 tint = { 1.0f, 1.0f, 1.0f };  // the cards' emissive hue, lightly
 		bool tooSmall = false;               // torch / candle sized: drawn with a small kind if one is installed
 		bool hidden = false;
-		bool seen = false;
 	};
 
 	// the detection data (Data/Shaders/VolumetricFire/Detection.ini, optional): new fire meshes need no per-mod patch
@@ -139,6 +141,21 @@ struct VolumetricFire : Feature
 	std::unordered_map<RE::FormID, bool> baseHasFlames;  // base form -> its 3D carries flame cards (found once per base)
 	std::unordered_set<RE::FormID> logged;               // references already written to the log
 	uint32_t scanCountdown = 0;
+
+	// references to (re)check: queued when their 3D loads or unloads (the game's object-loaded event) and by one sweep of
+	// the loaded cells after a load or when the feature is switched on; worked off a slice per frame (a time budget), so
+	// a crowded hall costs no frame a full scan
+	struct LoadSink : RE::BSTEventSink<RE::TESObjectLoadedEvent>
+	{
+		VolumetricFire* owner = nullptr;
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* a_event, RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override;
+	} loadSink;
+	std::mutex incomingLock;
+	std::vector<RE::FormID> incoming;                    // from the event (any thread), moved to work on the render thread
+	std::deque<RE::FormID> work;                         // references still to check
+	std::vector<std::pair<RE::FormID, uint32_t>> retry;  // 3D attached but not placed yet: checked again after a few frames
+	uint32_t frameIndex = 0;
+	bool needSweep = true;
 	double clockSeconds = 0.0;
 	int drawnLastFrame = 0;
 	bool kindsLoaded = false;
@@ -155,6 +172,9 @@ private:
 	void LoadKinds();
 	void CompileShaders();
 	void ScanFires();
+	void Sweep();
+	void CheckTracked();
+	bool Classify(RE::FormID a_id, int& a_newBases);
 	void SetCardsHidden(Tracked& a_fire, bool a_hidden);
 	static bool Alive(const Tracked& a_fire);
 	void UnhideAll();

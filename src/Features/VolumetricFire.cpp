@@ -30,7 +30,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 namespace
 {
 	constexpr int kMaxFiresLimit = 32;
-	constexpr uint32_t kScanInterval = 15;  // frames between reference scans
+	constexpr uint32_t kScanInterval = 15;                  // frames between checks of the tracked fires
+	constexpr std::chrono::microseconds kScanBudget{ 30 };  // the reference queue's time per frame
 	constexpr float kStepVox[3] = { 2.0f, 1.25f, 0.9f };
 	constexpr float kFlameFootprint = 0.7f;  // fires closer than this share of the box width share one volume
 	constexpr float kFlameShare = 0.45f;     // the visible flames' share of the box height
@@ -498,103 +499,182 @@ void VolumetricFire::GameReset()
 	tracked.clear();
 	logged.clear();
 	scanCountdown = 0;
+	work.clear();
+	retry.clear();
+	needSweep = true;
 }
 
-// the loaded references near the camera whose 3D carries flame cards: found from the cards themselves (no mesh list), each
-// base form checked once; new fires tracked (and logged once), gone ones dropped with their cards shown again
-void VolumetricFire::ScanFires()
+// a reference whose 3D loaded or unloaded: checked on the render thread, a slice per frame
+RE::BSEventNotifyControl VolumetricFire::LoadSink::ProcessEvent(const RE::TESObjectLoadedEvent* a_event, RE::BSTEventSource<RE::TESObjectLoadedEvent>*)
+{
+	if (a_event && owner) {
+		std::lock_guard lock(owner->incomingLock);
+		owner->incoming.push_back(a_event->formID);
+	}
+	return RE::BSEventNotifyControl::kContinue;
+}
+
+void VolumetricFire::DataLoaded()
+{
+	if (REL::Module::IsVR())
+		return;
+	loadSink.owner = this;
+	if (auto events = RE::ScriptEventSourceHolder::GetSingleton())
+		events->AddEventSink<RE::TESObjectLoadedEvent>(&loadSink);
+}
+
+// every loaded reference queued once (after a load, or when the feature is switched on): later changes come from the event
+void VolumetricFire::Sweep()
 {
 	auto tes = RE::TES::GetSingleton();
 	auto player = RE::PlayerCharacter::GetSingleton();
 	if (!tes || !player || !player->GetParentCell())
 		return;
-
-	for (auto& [id, fire] : tracked)
-		fire.seen = false;
-
-	int newBases = 0;
-	const float radius = settings.MaxDistance * 1.25f;
-	tes->ForEachReferenceInRange(player, radius, [&](RE::TESObjectREFR* a_ref) {
-		if (!a_ref || a_ref->IsDisabled() || a_ref->IsDeleted() || a_ref->Is(RE::FormType::ActorCharacter))
-			return RE::BSContainer::ForEachResult::kContinue;
-		auto base = a_ref->GetBaseObject();
-		auto root = a_ref->Get3D();
-		if (!base || !root)
-			return RE::BSContainer::ForEachResult::kContinue;
-		auto known = baseHasFlames.find(base->GetFormID());
-		if (known != baseHasFlames.end() && !known->second)
-			return RE::BSContainer::ForEachResult::kContinue;
-		if (known == baseHasFlames.end()) {
-			if (newBases >= 64)  // spread a first look at a crowded area over several scans
-				return RE::BSContainer::ForEachResult::kContinue;
-			newBases++;
-			auto model = base->As<RE::TESModel>();
-			const std::string path = model && model->GetModel() ? Lower(model->GetModel()) : std::string{};
-			if (path.empty() || ContainsAny(path, detection.ignore)) {
-				baseHasFlames[base->GetFormID()] = false;
-				return RE::BSContainer::ForEachResult::kContinue;
-			}
-			Tracked probe;
-			std::string found;
-			baseHasFlames[base->GetFormID()] = FindCards(root, probe, found);
-			if (probe.cards.empty())
-				return RE::BSContainer::ForEachResult::kContinue;
-		}
-
-		auto& fire = tracked[a_ref->GetFormID()];
-		fire.seen = true;
-		if (fire.root != root) {
-			SetCardsHidden(fire, false);
-			fire.cards.clear();
-			fire.tooSmall = false;
-			fire.ref = a_ref->GetHandle();
-			fire.root = root;
-			fire.kind = 0;
-			fire.phase = static_cast<float>((a_ref->GetFormID() * 2654435761u) % 10007u) / 10007.0f * 60.0f;
-			std::string found;
-			FindCards(root, fire, found);
-			const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
-			if (fp.hi.z - fp.lo.z < 2.0f || fp.hi.x - fp.lo.x < 2.0f) {
-				// the 3D is attached but not placed yet (bounds still empty): sizing it now would mis-classify it - try again
-				fire.root = nullptr;
-				fire.cards.clear();
-				return RE::BSContainer::ForEachResult::kContinue;
-			}
-			auto modelForm = base->As<RE::TESModel>();
-			const std::string modelPath = modelForm && modelForm->GetModel() ? Lower(modelForm->GetModel()) : std::string{};
-			fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
-			// a hearth (by model, or a footprint long against its height) burns the line kind when one is installed; the
-			// others the first round kind
-			const bool hearth = !fire.tooSmall && (ContainsAny(modelPath, detection.hearthPatterns) || fp.length > detection.hearthRatio * fp.height);
-			fire.kind = 0;
-			bool kindFound = false;
-			for (uint32_t k = 0; k < kinds.size(); k++) {
-				if (kinds[k].isSmall == fire.tooSmall && (kinds[k].isSmall || kinds[k].line == hearth)) {
-					fire.kind = k;
-					kindFound = true;
-					break;
-				}
-			}
-			if (!kindFound && fire.tooSmall)
-				fire.kind = UINT32_MAX;  // no small kind installed: keeps its cards
-			if (logged.insert(a_ref->GetFormID()).second) {
-				auto model = base->As<RE::TESModel>();
-				logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; {}",
-					a_ref->GetFormID(), base->GetFormID(), base->GetName(), model && model->GetModel() ? model->GetModel() : "", fire.cards.size(), found,
-					fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed,
-					fire.kind >= kinds.size() ? std::string("torch-sized, no small kind - keeps its cards") : "drawn as " + kinds[fire.kind].name);
-			}
-		}
+	work.clear();
+	tes->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+		if (a_ref)
+			work.push_back(a_ref->GetFormID());
 		return RE::BSContainer::ForEachResult::kContinue;
 	});
+	needSweep = false;
+}
 
+// one reference: tracked as a fire when its 3D carries flame cards (found from the cards themselves - no mesh list - each
+// base form checked once; new fires logged once), dropped with its cards shown again when its 3D is gone. False = not done
+// (a new base form over this frame's budget): it stays at the front of the queue
+bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
+{
+	auto existing = tracked.find(a_id);
+	auto drop = [&]() {
+		if (existing != tracked.end()) {
+			SetCardsHidden(existing->second, false);
+			tracked.erase(existing);
+		}
+		return true;
+	};
+	auto a_ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_id);
+	if (!a_ref || a_ref->IsDisabled() || a_ref->IsDeleted() || a_ref->Is(RE::FormType::ActorCharacter))
+		return drop();
+	auto base = a_ref->GetBaseObject();
+	auto root = a_ref->Get3D();
+	if (!base || !root)
+		return drop();
+	auto known = baseHasFlames.find(base->GetFormID());
+	if (known != baseHasFlames.end() && !known->second)
+		return drop();
+	if (known == baseHasFlames.end()) {
+		if (a_newBases >= 4)  // a first look at a base walks its 3D: a few per frame
+			return false;
+		a_newBases++;
+		auto model = base->As<RE::TESModel>();
+		const std::string path = model && model->GetModel() ? Lower(model->GetModel()) : std::string{};
+		if (path.empty() || ContainsAny(path, detection.ignore)) {
+			baseHasFlames[base->GetFormID()] = false;
+			return drop();
+		}
+		Tracked probe;
+		std::string found;
+		baseHasFlames[base->GetFormID()] = FindCards(root, probe, found);
+		if (probe.cards.empty())
+			return drop();
+	}
+
+	auto& fire = tracked[a_id];
+	if (fire.root == root)
+		return true;
+	SetCardsHidden(fire, false);
+	fire.cards.clear();
+	fire.tooSmall = false;
+	fire.ref = a_ref->GetHandle();
+	fire.root = root;
+	fire.kind = 0;
+	fire.phase = static_cast<float>((a_id * 2654435761u) % 10007u) / 10007.0f * 60.0f;
+	std::string found;
+	FindCards(root, fire, found);
+	const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
+	if (fire.cards.empty()) {
+		tracked.erase(a_id);
+		return true;
+	}
+	if (fp.hi.z - fp.lo.z < 2.0f || fp.hi.x - fp.lo.x < 2.0f) {
+		// the 3D is attached but not placed yet (bounds still empty): sizing it now would mis-classify it - try again
+		tracked.erase(a_id);
+		retry.emplace_back(a_id, frameIndex + kScanInterval);
+		return true;
+	}
+	auto modelForm = base->As<RE::TESModel>();
+	const std::string modelPath = modelForm && modelForm->GetModel() ? Lower(modelForm->GetModel()) : std::string{};
+	fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
+	// a hearth (by model, or a footprint long against its height) burns the line kind when one is installed; the others the
+	// first round kind
+	const bool hearth = !fire.tooSmall && (ContainsAny(modelPath, detection.hearthPatterns) || fp.length > detection.hearthRatio * fp.height);
+	fire.kind = 0;
+	bool kindFound = false;
+	for (uint32_t k = 0; k < kinds.size(); k++) {
+		if (kinds[k].isSmall == fire.tooSmall && (kinds[k].isSmall || kinds[k].line == hearth)) {
+			fire.kind = k;
+			kindFound = true;
+			break;
+		}
+	}
+	if (!kindFound && fire.tooSmall)
+		fire.kind = UINT32_MAX;  // no small kind installed: keeps its cards
+	if (logged.insert(a_id).second) {
+		logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; {}",
+			a_id, base->GetFormID(), base->GetName(), modelPath, fire.cards.size(), found,
+			fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed,
+			fire.kind >= kinds.size() ? std::string("torch-sized, no small kind - keeps its cards") : "drawn as " + kinds[fire.kind].name);
+	}
+	return true;
+}
+
+// the tracked fires whose 3D is gone or replaced without an event, and the deferred ones whose time has come, back in the queue
+void VolumetricFire::CheckTracked()
+{
 	for (auto it = tracked.begin(); it != tracked.end();) {
-		if (!it->second.seen || it->second.cards.empty()) {
+		if (!Alive(it->second)) {
 			SetCardsHidden(it->second, false);
+			work.push_back(it->first);
 			it = tracked.erase(it);
 		} else {
 			++it;
 		}
+	}
+	std::erase_if(retry, [&](const auto& a_entry) {
+		if (static_cast<int32_t>(frameIndex - a_entry.second) < 0)
+			return false;
+		work.push_back(a_entry.first);
+		return true;
+	});
+}
+
+// the queue worked off within a time budget per frame
+void VolumetricFire::ScanFires()
+{
+	{
+		std::lock_guard lock(incomingLock);
+		work.insert(work.end(), incoming.begin(), incoming.end());
+		incoming.clear();
+	}
+	if (needSweep)
+		Sweep();
+	if (scanCountdown == 0) {
+		CheckTracked();
+		scanCountdown = kScanInterval;
+	}
+	scanCountdown--;
+	if (work.empty())
+		return;
+
+	const auto start = std::chrono::steady_clock::now();
+	int newBases = 0;
+	int done = 0;
+	while (!work.empty()) {
+		if (!Classify(work.front(), newBases))
+			break;
+		work.pop_front();
+		if ((++done & 7) == 0 && std::chrono::steady_clock::now() - start > kScanBudget)
+			break;
 	}
 }
 
@@ -606,6 +686,14 @@ void VolumetricFire::DrawFires()
 			UnhideAll();
 			tracked.clear();
 		}
+		// switched off: nothing queued meanwhile; one sweep when it is switched on again
+		{
+			std::lock_guard lock(incomingLock);
+			incoming.clear();
+		}
+		work.clear();
+		retry.clear();
+		needSweep = true;
 		return;
 	}
 	if (!kindsLoaded)
@@ -622,13 +710,10 @@ void VolumetricFire::DrawFires()
 
 	clockSeconds += globals::game::deltaTime ? static_cast<double>(*globals::game::deltaTime) : 1.0 / 60.0;
 
-	if (scanCountdown == 0) {
-		globals::profiler->BeginPass("VolumetricFire::Scan");
-		ScanFires();
-		globals::profiler->EndPass();
-		scanCountdown = kScanInterval;
-	}
-	scanCountdown--;
+	frameIndex++;
+	globals::profiler->BeginPass("VolumetricFire::Scan");
+	ScanFires();
+	globals::profiler->EndPass();
 
 	// the nearest fires within range, with their boxes; the others show their mesh flames
 	const auto& fb = globals::game::frameBufferCached;
@@ -652,6 +737,11 @@ void VolumetricFire::DrawFires()
 	for (auto& [id, fire] : tracked) {
 		auto ref = fire.ref.get();
 		if (!ref || !fire.root || ref->Get3D() != fire.root || fire.kind >= kinds.size()) {
+			SetCardsHidden(fire, false);
+			continue;
+		}
+		// far off (every loaded fire is tracked): skipped before its cards are measured
+		if (ref->GetPosition().GetDistance(eye) > std::max(settings.MaxDistance, settings.SmallDistance) + 2000.0f) {
 			SetCardsHidden(fire, false);
 			continue;
 		}
