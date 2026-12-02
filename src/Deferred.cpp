@@ -19,6 +19,7 @@
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/Upscaling.h"
+#include "Features/VolumetricFire.h"
 
 #include "Hooks.h"
 
@@ -450,6 +451,9 @@ void Deferred::DeferredPasses()
 
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
+
+	if (globals::features::volumetricFire.loaded)
+		globals::features::volumetricFire.DrawFires();
 
 	if (globals::features::effects11.loaded) {
 		globals::features::effects11.DrawVolumetricRays();

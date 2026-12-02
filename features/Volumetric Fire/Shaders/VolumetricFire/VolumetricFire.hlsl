@@ -1,0 +1,165 @@
+// Volumetric Fire: one fire's baked volume ray-marched against the scene depth and blended into the HDR main target.
+// Written for Community Shaders from published volume-rendering techniques: front-to-back emission-absorption
+// integration, unsharp masking against a coarser mip, mip-blurred in-scattering and a short shadow march.
+//
+// The volume (one frame, BC7 3D texture with mips, uvw = x, y, z-up over the fire's box):
+//   r = sqrt(flames / flamePeak), g = temperature remapped to 0..1 of the colour gradient, b = sqrt(density / densityPeak)
+// Output: rgb = the fire's radiance along the pixel's ray, a = the smoke's transmittance (the scene behind is multiplied by it)
+
+#include "Common/FrameBuffer.hlsli"
+#include "Common/Random.hlsli"
+
+cbuffer FireCB : register(b0)
+{
+	float4 BoxCenter;  // xyz camera-relative bottom-centre of the box, w = yaw cos
+	float4 BoxSize;    // xyz size (game units), w = yaw sin
+	float4 VolRes;     // xyz voxels, w = source cm per game unit
+	float4 Screen;     // xy dynamic-resolution size, zw its inverse
+	float4 P0;         // FlameGain, Emission, ShapePow, Intensity
+	float4 P1;         // FlamePeak, -, RemapRamp, GradEnd
+	float4 P2;         // SharpFlames, SharpTemp, SharpSmoke, SharpMip
+	float4 P3;         // SmokeAbsorb, SmokeAlbedo, SmokeAmbient, FlameAbsorb
+	float4 P4;         // ScatterGain, ScatterMip, ShadowDensity, ShadowSteps
+	float4 P5;         // ScatterColour rgb, ShadowVox
+	float4 P6;         // StepVox, MaxSteps, DensityPeak, SmokeClear
+	float4 P7;         // Yellow, CoreKnee, YellowLo, YellowHi
+	float4 Grad[16];   // t, linear rgb
+	float4 Misc;       // x gradient stops, y frame, z show bounds, w noise frame
+};
+
+Texture2D<float> DepthTexture : register(t0);
+Texture3D<float4> Volume : register(t1);
+SamplerState VolumeSampler : register(s0);
+
+struct VS_OUTPUT
+{
+	float4 pos : SV_POSITION;
+};
+
+// a full-screen triangle; the scissor rectangle limits it to the fire's box
+VS_OUTPUT MainVS(uint id : SV_VertexID)
+{
+	VS_OUTPUT o;
+	float2 uv = float2((id << 1) & 2, id & 2);
+	o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+	return o;
+}
+
+float3 FireGradient(float u)
+{
+	float3 c = Grad[0].yzw;
+	const int n = (int)Misc.x;
+	[loop] for (int i = 1; i < n; ++i)
+	{
+		if (u > Grad[i - 1].x)
+			c = lerp(Grad[i - 1].yzw, Grad[i].yzw, saturate((u - Grad[i - 1].x) / max(1e-4, Grad[i].x - Grad[i - 1].x)));
+	}
+	return c;
+}
+
+// unsharp mask: the value pushed away from its blurred surroundings (never below 0)
+float Sharpen(float v, float vBlur, float amount)
+{
+	return max(0.0, v + amount * (v - vBlur));
+}
+
+float4 Fetch(float3 uvw, float mip)
+{
+	return Volume.SampleLevel(VolumeSampler, uvw, mip);
+}
+
+float Flames(float4 s) { return s.r * s.r * P1.x; }
+float Smoke(float4 s) { return s.b * s.b * P6.z; }
+
+float3 Unproject(float2 ndc, float depth)
+{
+	float4 p = mul(FrameBuffer::CameraViewProjInverse, float4(ndc, depth, 1));
+	return p.xyz / p.w;
+}
+
+float4 MainPS(VS_OUTPUT input) : SV_Target0
+{
+	const float2 pix = input.pos.xy;
+	const float2 uv = pix * Screen.zw;
+	const float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
+
+	// the pixel's ray, camera-relative (game units)
+	const float depth = DepthTexture.Load(int3(pix, 0));
+	const float3 eye = mul(FrameBuffer::CameraViewInverse, float4(0, 0, 0, 1)).xyz;
+	const float3 scenePos = Unproject(ndc, depth);
+	const float sceneDist = length(scenePos - eye);
+	const float3 dir = (scenePos - eye) / max(sceneDist, 1e-4);
+
+	// into the box's uvw: yaw undone, x/y centred, z up from the bottom
+	const float c = BoxCenter.w, s = BoxSize.w;
+	const float3 rel = eye - BoxCenter.xyz;
+	const float3 Ou = float3((c * rel.x + s * rel.y) / BoxSize.x + 0.5, (-s * rel.x + c * rel.y) / BoxSize.y + 0.5, rel.z / BoxSize.z);
+	float3 Du = float3((c * dir.x + s * dir.y) / BoxSize.x, (-s * dir.x + c * dir.y) / BoxSize.y, dir.z / BoxSize.z);
+	Du += 1e-9 * (step(0.0, Du) * 2.0 - 1.0);
+	const float3 invDu = rcp(Du);
+	const float3 ta = (0.0 - Ou) * invDu, tb = (1.0 - Ou) * invDu;
+	const float3 tlo = min(ta, tb), thi = max(ta, tb);
+	const float tIn = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
+	const float tOut = min(min(min(thi.x, thi.y), thi.z), sceneDist);
+	if (tOut <= tIn)
+		discard;
+
+	const float voxPerUnit = length(Du * VolRes.xyz);
+	const float dt = P6.x / max(voxPerUnit, 1e-6);  // the step (game units)
+	const float dtCm = dt * VolRes.w;                 // ... in the source's cm (the look's per-cm values)
+	const float3 downUVW = float3(0, 0, -1.0 / VolRes.z);
+	const float shadowStepCm = P5.w * VolRes.w * BoxSize.z / VolRes.z;
+
+	float T = 1.0;
+	float3 L = 0;
+	float t = tIn + dt * Random::InterleavedGradientNoise(pix, (uint)Misc.w);
+	const int maxSteps = (int)P6.y;
+	[loop] for (int i = 0; i < maxSteps && t < tOut; ++i)
+	{
+		const float3 uvw = Ou + Du * t;
+		const float4 s0 = Fetch(uvw, 0);
+		if (s0.r + s0.b < 0.004)  // empty air
+		{
+			t += dt;
+			continue;
+		}
+		const float4 s1 = Fetch(uvw, P2.w);
+
+		// flames: emission coloured by the temperature through the gradient
+		const float fl = Sharpen(Flames(s0) * P0.x, Flames(s1) * P0.x, P2.x);
+		const float tk = Sharpen(s0.g, s1.g, P2.y);
+		const float u = pow(saturate(tk), P1.z) * P1.w;
+		// a lick's hotter inside turns yellow, its cooler edge stays orange; CoreKnee compresses the brightest emission
+		float3 col = FireGradient(u);
+		col.g = max(col.g, lerp(col.g, 0.6 * col.r, P7.x * smoothstep(P7.z, P7.w, u)));
+		float3 ef = col * pow(fl, P0.z) * P0.y;
+		ef *= rcp(1.0 + P7.y * max(ef.r, max(ef.g, ef.b)));
+
+		// smoke: absorbs; lit by the flames' light scattered over a radius (shadowed toward the flames below) and a little ambient
+		const float d = Sharpen(Smoke(s0), Smoke(s1), P2.z) * rcp(1.0 + P6.w * fl);
+		const float sigma = d * P3.x + fl * P3.w;
+		const float tr = exp(-sigma * dtCm);
+		float3 ls = 0;
+		if (d * P3.x > 1e-5)
+		{
+			const float flB = Flames(Fetch(uvw, P4.y)) * P0.x;
+			float occ = 0;
+			[loop] for (float k = 1.0; k <= P4.w; k += 1.0)
+				occ += Smoke(Fetch(saturate(uvw + downUVW * P5.w * k), 1));
+			const float shadow = exp(-P4.z * P3.x * occ * shadowStepCm);
+			ls = P3.y * (P3.z + P5.rgb * flB * P4.x * shadow);
+		}
+		L += T * (ef * dtCm + ls * (1.0 - tr));
+		T *= tr;
+		if (T < 0.003)
+		{
+			T = 0;
+			break;
+		}
+		t += dt;
+	}
+	L *= P0.w;
+	if (Misc.z > 0.5)
+		L += float3(0.0, 0.04, 0.0);
+	return float4(L, T);
+}
