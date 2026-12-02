@@ -195,6 +195,7 @@ void VolumetricFire::LoadKinds()
 	kinds.clear();
 	baseHasFlames.clear();
 	LoadDetection();
+	size_t totalBytes = 0;
 	kindsLoaded = true;
 	const std::filesystem::path root = "Data\\Shaders\\VolumetricFire";
 	std::error_code ec;
@@ -257,12 +258,28 @@ void VolumetricFire::LoadKinds()
 				logger::warn("[VolumetricFire] {}: no frames, skipped", name);
 				continue;
 			}
-			logger::info("[VolumetricFire] kind {}: {} frames at {} fps", name, k.frames.size(), k.fps);
+			size_t bytes = 0;
+			for (auto& srv : k.frames) {
+				winrt::com_ptr<ID3D11Resource> res;
+				srv->GetResource(res.put());
+				D3D11_TEXTURE3D_DESC td{};
+				if (auto tex = res.try_as<ID3D11Texture3D>()) {
+					tex->GetDesc(&td);
+					// BC7: 1 byte per voxel; every mip level counted
+					for (UINT m = 0; m < td.MipLevels; m++) {
+						const size_t w = std::max<UINT>(td.Width >> m, 1), hgt = std::max<UINT>(td.Height >> m, 1), dep = std::max<UINT>(td.Depth >> m, 1);
+						bytes += ((w + 3) / 4) * ((hgt + 3) / 4) * 16 * dep;
+					}
+				}
+			}
+			totalBytes += bytes;
+			logger::info("[VolumetricFire] kind {}: {} frames at {} fps, {:.1f} MB of video memory", name, k.frames.size(), k.fps, bytes / 1048576.0);
 			kinds.push_back(std::move(k));
 		} catch (const std::exception& e) {
 			logger::error("[VolumetricFire] {}: {}", jsonPath.string(), e.what());
 		}
 	}
+	logger::info("[VolumetricFire] {} kind(s) loaded, {:.1f} MB of video memory in all (loaded once, shared by every fire)", kinds.size(), totalBytes / 1048576.0);
 }
 
 namespace
@@ -521,6 +538,12 @@ void VolumetricFire::ScanFires()
 			std::string found;
 			FindCards(root, fire, found);
 			const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
+			if (fp.hi.z - fp.lo.z < 2.0f || fp.hi.x - fp.lo.x < 2.0f) {
+				// the 3D is attached but not placed yet (bounds still empty): sizing it now would mis-classify it - try again
+				fire.root.reset();
+				fire.cards.clear();
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
 			auto modelForm = base->As<RE::TESModel>();
 			const std::string modelPath = modelForm && modelForm->GetModel() ? Lower(modelForm->GetModel()) : std::string{};
 			fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
@@ -638,7 +661,7 @@ void VolumetricFire::DrawFires()
 			d.fire = &fire;
 			d.distance = cardCenter.GetDistance(eye);
 			d.size = { kind.sizeUnits.x * scale, kind.sizeUnits.y * scale, kind.sizeUnits.z * scale };
-			d.bottom = { cardCenter.x, cardCenter.y, cardCenter.z - 0.5f * flameHeight + kind.originUnits.z * scale };
+			d.bottom = { cardCenter.x, cardCenter.y, cardCenter.z - kind.anchorDrop * flameHeight + kind.originUnits.z * scale };
 			d.yaw = ref->GetAngleZ();
 			d.phase = fire.phase;
 			d.gain = 1.0f;
