@@ -619,7 +619,9 @@ void VolumetricFire::DrawFires()
 	clockSeconds += globals::game::deltaTime ? static_cast<double>(*globals::game::deltaTime) : 1.0 / 60.0;
 
 	if (scanCountdown == 0) {
+		globals::profiler->BeginPass("VolumetricFire::Scan");
 		ScanFires();
+		globals::profiler->EndPass();
 		scanCountdown = kScanInterval;
 	}
 	scanCountdown--;
