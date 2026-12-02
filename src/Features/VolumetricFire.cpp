@@ -508,6 +508,7 @@ void VolumetricFire::GameReset()
 	UnhideAll();
 	tracked.clear();
 	logged.clear();
+	drawLogged.clear();
 	scanCountdown = 0;
 	work.clear();
 	retry.clear();
@@ -890,6 +891,9 @@ void VolumetricFire::DrawFires()
 				d.fadeLo = (first && !flipped) || (last && flipped);
 				d.fadeHi = (last && !flipped) || (first && flipped);
 			}
+			if (t == 0 && drawLogged.insert(id).second)
+				logger::info("[VolumetricFire] draw {:08X}: tiles {}; radius {:.0f} (bed {} r {:.0f} top {:.0f}); fp {:.0f} x {:.0f} x {:.0f}; scale {:.3f}; size {:.0f} x {:.0f} x {:.0f}; bottom ({:.0f}, {:.0f}, {:.0f}); center z {:.0f}",
+					id, tiles, radius, bed.valid ? fire.bed.size() : 0, bed.radius, bed.top, fp.width, fp.length, fp.height, scale, d.size.x, d.size.y, d.size.z, d.bottom.x, d.bottom.y, d.bottom.z, center.z);
 			draws.push_back(d);
 		}
 	}

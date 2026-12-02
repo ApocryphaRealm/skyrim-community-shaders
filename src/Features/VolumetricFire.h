@@ -142,6 +142,7 @@ struct VolumetricFire : Feature
 	std::unordered_map<RE::FormID, Tracked> tracked;     // by reference FormID
 	std::unordered_map<RE::FormID, bool> baseHasFlames;  // base form -> its 3D carries flame cards (found once per base)
 	std::unordered_set<RE::FormID> logged;               // references already written to the log
+	std::unordered_set<RE::FormID> drawLogged;           // references whose first draw (size, anchor) is logged
 	uint32_t scanCountdown = 0;
 
 	// references to (re)check: queued when their 3D loads or unloads (the game's object-loaded event) and by one sweep of
