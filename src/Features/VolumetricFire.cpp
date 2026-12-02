@@ -890,40 +890,49 @@ void VolumetricFire::DrawFires()
 			draws.push_back(d);
 		}
 	}
-	std::sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) { return a.distance < b.distance; });
 	// fires stacked on one spot (a long fire pit is several overlapping Embers fires) share one volume: a fire whose anchor
 	// lies inside an already kept fire's flame footprint is not drawn again, but its cards are still hidden (the neighbour
-	// covers it) - otherwise the overlapping volumes add up to an over-bright blob
-	std::vector<Draw> kept;
+	// covers it) - otherwise the overlapping volumes add up to an over-bright blob. Which one survives must not depend on
+	// the camera (nearest-first made the volume flip between two fires' places as the view turned): the largest first,
+	// ties by position; only then the survivors are ranked by distance for the fire limits
+	std::sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) {
+		if (a.size.x != b.size.x)
+			return a.size.x > b.size.x;
+		if (a.bottom.x != b.bottom.x)
+			return a.bottom.x < b.bottom.x;
+		return a.bottom.y < b.bottom.y;
+	});
+	std::vector<Draw> survivors;
 	std::vector<Tracked*> covered;
-	int smallKept = 0;
 	for (auto& d : draws) {
-		if (d.isSmall) {
-			if (smallKept < settings.MaxSmallFires) {
-				kept.push_back(d);
-				smallKept++;
-			} else {
-				SetCardsHidden(*d.fire, false);
-			}
-			continue;
-		}
 		bool overlaps = false;
-		for (auto& k : kept) {
-			if (k.fire == d.fire || k.isSmall)
-				continue;
-			const float dx = d.bottom.x - k.bottom.x, dy = d.bottom.y - k.bottom.y;
-			const float r = 0.5f * kFlameFootprint * std::min(d.size.x, k.size.x);
-			if (dx * dx + dy * dy < r * r) {
-				overlaps = true;
-				break;
+		if (!d.isSmall) {
+			for (auto& k : survivors) {
+				if (k.fire == d.fire || k.isSmall)
+					continue;
+				const float dx = d.bottom.x - k.bottom.x, dy = d.bottom.y - k.bottom.y;
+				const float r = 0.5f * kFlameFootprint * std::min(d.size.x, k.size.x);
+				if (dx * dx + dy * dy < r * r) {
+					overlaps = true;
+					break;
+				}
 			}
 		}
 		if (overlaps)
 			covered.push_back(d.fire);
-		else if (kept.size() - static_cast<size_t>(smallKept) < static_cast<size_t>(settings.MaxFires))
-			kept.push_back(d);
 		else
+			survivors.push_back(d);
+	}
+	std::sort(survivors.begin(), survivors.end(), [](const Draw& a, const Draw& b) { return a.distance < b.distance; });
+	std::vector<Draw> kept;
+	int smallKept = 0, largeKept = 0;
+	for (auto& d : survivors) {
+		if (d.isSmall ? smallKept < settings.MaxSmallFires : largeKept < settings.MaxFires) {
+			kept.push_back(d);
+			(d.isSmall ? smallKept : largeKept)++;
+		} else {
 			SetCardsHidden(*d.fire, false);
+		}
 	}
 	draws.swap(kept);
 	for (auto& d : draws)
