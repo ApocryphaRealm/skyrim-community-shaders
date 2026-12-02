@@ -202,6 +202,9 @@ public:
 	/** @brief Called after all game data files have been loaded. */
 	virtual void DataLoaded() {}
 
+	/** @brief Called before a save loads or a new game starts (backported from 2.0.x for Volumetric Fire). */
+	virtual void GameReset() {}
+
 	/** @brief Called after loading an existing save. */
 	virtual void GameLoaded() {}
 

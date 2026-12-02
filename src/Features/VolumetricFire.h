@@ -38,12 +38,11 @@ struct VolumetricFire : Feature
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
 	virtual void DrawSettings() override;
-	virtual bool HasDebugSection() const override { return true; }
-	virtual void DrawDebugSection() override;
+	void DrawDebugSection();  // 1.9.1 has no debug-section hook: drawn from DrawSettings
 
 	virtual void SetupResources() override;
 	virtual void ClearShaderCache() override;
-	virtual void GameReset() override;
+	virtual void GameReset() override;  // hook added to this fork's Feature (1.9.1 lacks it)
 	virtual void DataLoaded() override;
 
 	/** @brief Finds the fires, hides their flame cards and draws their volumes; called after the deferred composite. */

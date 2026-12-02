@@ -119,6 +119,8 @@ void VolumetricFire::DrawSettings()
 	ImGui::Checkbox(T(TKEY("hide_cards"), "Hide Mesh Flames Where Drawn"), &settings.HideFlameCards);
 	if (!settings.Enabled || !settings.HideFlameCards)
 		UnhideAll();
+	if (ImGui::CollapsingHeader("Debug"))
+		DrawDebugSection();
 }
 
 void VolumetricFire::DrawDebugSection()
