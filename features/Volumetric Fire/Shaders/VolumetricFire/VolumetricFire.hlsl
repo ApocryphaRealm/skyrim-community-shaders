@@ -26,7 +26,7 @@ cbuffer FireCB : register(b0)
 	float4 P8;         // x highlight limit (0 = none), yzw the cards' tint
 	float4 P9;         // x top fade start (box height 0..1), y smoke scale (indoors less), z/w fade at the y=0 / y=1 end
 	float4 Grad[16];   // t, linear rgb
-	float4 Misc;       // x gradient stops, y frame, z show bounds, w noise frame
+	float4 Misc;       // x gradient stops, y frame, z unused, w noise frame
 };
 
 Texture2D<float> DepthTexture : register(t0);
@@ -35,7 +35,7 @@ SamplerState VolumeSampler : register(s0);
 
 struct VS_OUTPUT
 {
-	float4 pos : SV_POSITION;
+	float4 pos: SV_POSITION;
 };
 
 // a full-screen triangle; the scissor rectangle limits it to the fire's box
@@ -108,7 +108,7 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 
 	const float voxPerUnit = length(Du * VolRes.xyz);
 	const float dt = P6.x / max(voxPerUnit, 1e-6);  // the step (game units)
-	const float dtCm = dt * VolRes.w;                 // ... in the source's cm (the look's per-cm values)
+	const float dtCm = dt * VolRes.w;               // ... in the source's cm (the look's per-cm values)
 	const float3 downUVW = float3(0, 0, -1.0 / VolRes.z);
 	const float shadowStepCm = P5.w * VolRes.w * BoxSize.z / VolRes.z;
 
@@ -129,7 +129,7 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		// the cooler top of the flames and the smoke above them fade out toward the box top (no translucent curtain)
 		float topFade = 1.0 - smoothstep(P9.x, 1.0, uvw.z);
 		// a line's end piece fades toward its outer end
-		topFade *= lerp(1.0, smoothstep(0.0, 0.45, uvw.y), P9.z) * lerp(1.0, smoothstep(0.0, 0.45, 1.0 - uvw.y), P9.w);
+		topFade *= lerp(1.0, smoothstep(0.05, 0.6, uvw.y), P9.z) * lerp(1.0, smoothstep(0.05, 0.6, 1.0 - uvw.y), P9.w);
 
 		// flames: emission coloured by the temperature through the gradient
 		const float fl = Sharpen(Flames(s0) * P0.x, Flames(s1) * P0.x, P2.x);
@@ -151,8 +151,7 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		const float sigma = d * P3.x + fl * P3.w;
 		const float tr = exp(-sigma * dtCm);
 		float3 ls = 0;
-		if (d * P3.x > 1e-5)
-		{
+		if (d * P3.x > 1e-5) {
 			const float flB = Flames(Fetch(uvw, P4.y)) * P0.x;
 			float occ = 0;
 			[loop] for (float k = 1.0; k <= P4.w; k += 1.0)
@@ -162,8 +161,7 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		}
 		L += T * (ef * dtCm + ls * (1.0 - tr));
 		T *= tr;
-		if (T < 0.003)
-		{
+		if (T < 0.003) {
 			T = 0;
 			break;
 		}
@@ -175,7 +173,5 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 	const float m = max(L.r, max(L.g, L.b));
 	if (P8.x > 0.0 && m > 1e-6)
 		L *= P8.x * (1.0 - exp(-m / P8.x)) / m;
-	if (Misc.z > 0.5)
-		L += float3(0.0, 0.04, 0.0);
 	return float4(L, T);
 }

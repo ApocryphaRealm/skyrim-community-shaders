@@ -20,23 +20,20 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	MaxFires,
 	Intensity,
 	Highlight,
-	CoreKnee,
-	FlameSharpen,
 	SizeScale,
 	IndoorSmoke,
 	TopFade,
 	MaxSmallFires,
 	SmallDistance,
-	HideFlameCards,
-	ShowBounds)
+	HideFlameCards)
 
 namespace
 {
 	constexpr int kMaxFiresLimit = 32;
 	constexpr uint32_t kScanInterval = 15;  // frames between reference scans
 	constexpr float kStepVox[3] = { 2.0f, 1.25f, 0.9f };
-	constexpr float kFlameFootprint = 0.7f;   // fires closer than this share of the box width share one volume
-	constexpr float kFlameShare = 0.45f;      // the visible flames' share of the box height
+	constexpr float kFlameFootprint = 0.7f;  // fires closer than this share of the box width share one volume
+	constexpr float kFlameShare = 0.45f;     // the visible flames' share of the box height
 
 	std::string Lower(std::string a_s)
 	{
@@ -125,13 +122,10 @@ void VolumetricFire::DrawSettings()
 
 void VolumetricFire::DrawDebugSection()
 {
-	ImGui::Checkbox("Show Bounds", &settings.ShowBounds);
-	ImGui::SliderFloat("Core Knee (-1 = kind)", &settings.CoreKnee, -1.0f, 5.0f, "%.2f");
-	ImGui::SliderFloat("Flame Sharpen (-1 = kind)", &settings.FlameSharpen, -1.0f, 6.0f, "%.2f");
-	ImGui::Text("Kinds loaded: %d", static_cast<int>(kinds.size()));
+	ImGui::Text(T(TKEY("kinds_loaded"), "Kinds loaded: %d"), static_cast<int>(kinds.size()));
 	for (auto& k : kinds)
-		ImGui::BulletText("%s: %d frames at %.0f fps", k.name.c_str(), static_cast<int>(k.frames.size()), k.fps);
-	ImGui::Text("Fires tracked: %d, drawn last frame: %d", static_cast<int>(tracked.size()), drawnLastFrame);
+		ImGui::BulletText(T(TKEY("kind_frames"), "%s: %d frames at %.0f fps"), k.name.c_str(), static_cast<int>(k.frames.size()), k.fps);
+	ImGui::Text(T(TKEY("fires_tracked"), "Fires tracked: %d, drawn last frame: %d"), static_cast<int>(tracked.size()), drawnLastFrame);
 }
 
 void VolumetricFire::SetupResources()
@@ -146,6 +140,7 @@ void VolumetricFire::SetupResources()
 	samplerDesc.MaxAnisotropy = 1;
 	samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
 	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, volumeSampler.put()));
+	Util::SetResourceName(volumeSampler.get(), "VolumetricFire::VolumeSampler");
 
 	// rgb added, the scene behind multiplied by the smoke's transmittance (alpha); alpha left as it was
 	D3D11_BLEND_DESC blendDesc{};
@@ -158,6 +153,7 @@ void VolumetricFire::SetupResources()
 	blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
 	blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 	DX::ThrowIfFailed(device->CreateBlendState(&blendDesc, blendState.put()));
+	Util::SetResourceName(blendState.get(), "VolumetricFire::Blend");
 
 	D3D11_RASTERIZER_DESC rasterDesc{};
 	rasterDesc.FillMode = D3D11_FILL_SOLID;
@@ -165,11 +161,13 @@ void VolumetricFire::SetupResources()
 	rasterDesc.DepthClipEnable = FALSE;
 	rasterDesc.ScissorEnable = TRUE;
 	DX::ThrowIfFailed(device->CreateRasterizerState(&rasterDesc, rasterState.put()));
+	Util::SetResourceName(rasterState.get(), "VolumetricFire::Raster");
 
 	D3D11_DEPTH_STENCIL_DESC depthDesc{};
 	depthDesc.DepthEnable = FALSE;
 	depthDesc.StencilEnable = FALSE;
 	DX::ThrowIfFailed(device->CreateDepthStencilState(&depthDesc, depthState.put()));
+	Util::SetResourceName(depthState.get(), "VolumetricFire::DepthOff");
 
 	CompileShaders();
 	LoadKinds();
@@ -185,9 +183,9 @@ void VolumetricFire::ClearShaderCache()
 void VolumetricFire::CompileShaders()
 {
 	if (auto vs = reinterpret_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricFire\\VolumetricFire.hlsl", {}, "vs_5_0", "MainVS")))
-		fireVS.attach(vs);
+		fireVS.attach(vs), Util::SetResourceName(vs, "VolumetricFire::VS");
 	if (auto ps = reinterpret_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricFire\\VolumetricFire.hlsl", {}, "ps_5_0", "MainPS")))
-		firePS.attach(ps);
+		firePS.attach(ps), Util::SetResourceName(ps, "VolumetricFire::PS");
 }
 
 void VolumetricFire::LoadKinds()
@@ -252,6 +250,7 @@ void VolumetricFire::LoadKinds()
 					logger::warn("[VolumetricFire] {}: frame {} missing or not a 3D texture", name, i);
 					break;
 				}
+				Util::SetResourceName(srv.get(), "VolumetricFire::%s frame %d", name.c_str(), i);
 				k.frames.push_back(std::move(srv));
 			}
 			if (k.frames.empty()) {
@@ -638,9 +637,9 @@ void VolumetricFire::DrawFires()
 		float3 size;
 		float yaw;
 		float phase;
-		float gain;  // this fire / tile's own brightness (0.85 .. 1.1): a row of fires is not one even band
-		bool isSmall = false;   // a torch: its own budget, not merged with neighbours
-		bool fadeLo = false;  // a line's end piece: fade toward its y = 0 / y = 1 end
+		float gain;            // this fire / tile's own brightness (0.85 .. 1.1): a row of fires is not one even band
+		bool isSmall = false;  // a torch: its own budget, not merged with neighbours
+		bool fadeLo = false;   // a line's end piece: fade toward its y = 0 / y = 1 end
 		bool fadeHi = false;
 	};
 	std::vector<Draw> draws;
@@ -691,8 +690,8 @@ void VolumetricFire::DrawFires()
 		float length = fp.length;
 		if (kind.line) {
 			// a line kind: the burning area only - the cards' bound is inflated by their spheres, so it is narrowed (60 %) and
-			// its ends inset (12 % each); pieces laid end to end along the length (the kind's Y along the long axis)
-			length = 0.76f * fp.length;
+			// its ends inset (15 % each); pieces laid end to end along the length (the kind's Y along the long axis)
+			length = 0.7f * fp.length;
 			scale = std::max(0.6f * fp.width, 1.0f) / std::max(kind.refWidth, 1.0f) * settings.SizeScale;
 			tiles = std::clamp(static_cast<int>(std::round(length / std::max(kind.sizeUnits.y * scale * 0.85f, 1.0f))), 1, std::max(detection.maxTiles, 1));
 			lineYaw = fp.alongX ? -1.5707963f : 0.0f;
@@ -823,10 +822,6 @@ void VolumetricFire::DrawFires()
 		for (int i = 0; i < 8; i++)
 			data.P[i] = kind.p[i];
 		data.P[0].w *= settings.Intensity * d.fire->gain * d.gain;
-		if (settings.CoreKnee >= 0.0f)
-			data.P[7].y = settings.CoreKnee;
-		if (settings.FlameSharpen >= 0.0f)
-			data.P[2].x = settings.FlameSharpen;
 		// the cards' emissive hue, a quarter of the way: a blue or green fire mod reads as such, a white one changes nothing
 		const float3 tint{ 0.75f + 0.25f * d.fire->tint.x, 0.75f + 0.25f * d.fire->tint.y, 0.75f + 0.25f * d.fire->tint.z };
 		data.P[8] = { settings.Highlight, tint.x, tint.y, tint.z };
@@ -839,7 +834,7 @@ void VolumetricFire::DrawFires()
 		data.P[1].x = kind.flamePeak;
 		for (size_t i = 0; i < kind.gradient.size(); i++)
 			data.Grad[i] = kind.gradient[i];
-		data.Misc = { static_cast<float>(kind.gradient.size()), static_cast<float>(frame), settings.ShowBounds ? 1.0f : 0.0f, static_cast<float>(globals::state->frameCount % 64u) };
+		data.Misc = { static_cast<float>(kind.gradient.size()), static_cast<float>(frame), 0.0f, static_cast<float>(globals::state->frameCount % 64u) };
 		fireCB->Update(data);
 
 		// the box's screen rectangle (the whole screen when a corner is behind the camera)
@@ -883,3 +878,5 @@ void VolumetricFire::DrawFires()
 	backup.Restore(context);
 	backup.Release();
 }
+
+#undef I18N_KEY_PREFIX
