@@ -136,7 +136,12 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		// a lick's hotter inside turns yellow, its cooler edge stays orange; CoreKnee compresses the brightest emission
 		float3 col = FireGradient(u);
 		col.g = max(col.g, lerp(col.g, 0.6 * col.r, P7.x * smoothstep(P7.z, P7.w, u)));
-		float3 ef = col * pow(fl, P0.z) * P0.y * topFade;
+		// the cool end of the ramp (the tongues' tips, the wisps above) is a dark orange-brown, not a saturated red, and it
+		// fades out faster with height: above ~30 % of the box (the flames' upper half) the cool parts lose most of their light
+		const float cool = 1.0 - smoothstep(0.04, 0.22, u);
+		col = lerp(col, float3(0.22, 0.09, 0.03), 0.7 * cool);
+		const float coolFade = lerp(1.0, 0.2, cool * smoothstep(0.22, 0.45, uvw.z));
+		float3 ef = col * pow(fl, P0.z) * P0.y * topFade * coolFade;
 		ef *= rcp(1.0 + P7.y * max(ef.r, max(ef.g, ef.b)));
 
 		// smoke: absorbs; lit by the flames' light scattered over a radius (shadowed toward the flames below) and a little ambient

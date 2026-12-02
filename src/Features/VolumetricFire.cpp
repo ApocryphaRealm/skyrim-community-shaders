@@ -575,6 +575,7 @@ void VolumetricFire::DrawFires()
 		float3 size;
 		float yaw;
 		float phase;
+		float gain;  // this fire / tile's own brightness (0.85 .. 1.1): a row of fires is not one even band
 	};
 	std::vector<Draw> draws;
 	for (auto& [id, fire] : tracked) {
@@ -612,6 +613,7 @@ void VolumetricFire::DrawFires()
 			d.bottom = { c.x + kind.originUnits.x * tileScale, c.y + kind.originUnits.y * tileScale, c.z - kind.anchorDrop * radius + kind.originUnits.z * tileScale };
 			d.yaw = ref->GetAngleZ() + 1.7f * static_cast<float>(t);
 			d.phase = fire.phase + 7.3f * static_cast<float>(t);
+			d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;
 			draws.push_back(d);
 		}
 	}
@@ -699,7 +701,7 @@ void VolumetricFire::DrawFires()
 		data.Screen = { dyn.x, dyn.y, 1.0f / dyn.x, 1.0f / dyn.y };
 		for (int i = 0; i < 8; i++)
 			data.P[i] = kind.p[i];
-		data.P[0].w *= settings.Intensity * d.fire->gain;
+		data.P[0].w *= settings.Intensity * d.fire->gain * d.gain;
 		if (settings.CoreKnee >= 0.0f)
 			data.P[7].y = settings.CoreKnee;
 		if (settings.FlameSharpen >= 0.0f)
