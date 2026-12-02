@@ -131,6 +131,14 @@ void TerrainBlending::SetupResources()
 
 void TerrainBlending::PostPostLoad()
 {
+	// Dynamic Terrain Deformation draws the terrain its own way and breaks terrain blending (upstream #2897 blocked
+	// all of CS for it). This build turns off only terrain blending, so the rest of CS keeps working alongside it.
+	if (std::filesystem::exists(L"Data/SKSE/Plugins/NMN_DeformableTerrain.dll")) {
+		failedLoadedMessage = "Disabled as Dynamic Terrain Deformation (NMN_DeformableTerrain.dll) has been detected, both cannot be used together";
+		loaded = false;
+		logger::warn("[Terrain Blending] {}", failedLoadedMessage);
+		return;
+	}
 	Hooks::Install();
 }
 
