@@ -55,7 +55,9 @@ struct VolumetricFire : Feature
 		float Highlight = 1.5f;       // the brightest a pixel of fire gets (max channel, soft): keeps the core yellow, not white
 		float CoreKnee = -1.0f;       // compresses the brightest samples; -1 = the kind's own
 		float FlameSharpen = -1.0f;   // the flames' unsharp-mask amount; -1 = the kind's own
-		float SizeScale = 1.0f;       // the volume's size against the flame cards it replaces
+		float SizeScale = 0.8f;       // the volume's size against the flame cards it replaces
+		float IndoorSmoke = 0.35f;    // the smoke's density indoors (a hall fills with a red curtain otherwise)
+		float TopFade = 0.55f;        // the box height (0..1) where the flames and smoke start fading out
 		bool HideFlameCards = true;   // hide the replaced flame cards while the volume draws
 		bool ShowBounds = false;      // debug: tint the volume's box
 	} settings;
@@ -83,7 +85,7 @@ struct VolumetricFire : Feature
 		float4 BoxSize;       // xyz size (game units), w = yaw sin
 		float4 VolRes;        // xyz voxels, w = source cm per game unit (at this fire's scale)
 		float4 Screen;        // xy dynamic-resolution size, zw 1 / that
-		float4 P[9];        // P8: x highlight limit
+		float4 P[10];       // P8: x highlight limit, yzw tint; P9: x top fade start, y smoke scale
 		float4 Grad[16];
 		float4 Misc;          // x gradient stops, y frame index (debug), z show bounds, w noise frame
 	};
@@ -113,6 +115,9 @@ struct VolumetricFire : Feature
 		std::vector<std::string> flameTextures = { "fireatlas", "gradflame" };  // source / palette texture substrings
 		std::vector<std::string> ignore = { "magic/", "actors/", "weapons/" };  // model substrings never treated as fire
 		std::vector<std::string> flameNames = { "flame", "fire" };              // shape / parent names for the scroller rule
+		std::vector<std::string> ignoreNames = { "glow", "coal", "ember", "smoke" };  // never flames, whatever the rule
+		std::vector<std::string> ignoreTextures = { "vaportile", "smoke", "glow" };   // haze / smoke / glow cards stay as they are
+		std::vector<std::string> smallPatterns = { "fireatlas06t", "torch", "candle", "lantern", "sconce" };  // torch-sized fires
 		bool scrollerRule = true;                        // a palette-mapped effect card with a float controller and a flame name
 		float minFlameHeight = 40.0f;                    // smaller fires (torches, candles) are logged, not drawn
 		float tileRatio = 1.8f;                          // a footprint this many times longer than wide is tiled

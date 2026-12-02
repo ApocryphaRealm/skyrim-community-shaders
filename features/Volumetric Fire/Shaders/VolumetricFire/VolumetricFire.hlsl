@@ -24,6 +24,7 @@ cbuffer FireCB : register(b0)
 	float4 P6;         // StepVox, MaxSteps, DensityPeak, SmokeClear
 	float4 P7;         // Yellow, CoreKnee, YellowLo, YellowHi
 	float4 P8;         // x highlight limit (0 = none), yzw the cards' tint
+	float4 P9;         // x top fade start (box height 0..1), y smoke scale (indoors less)
 	float4 Grad[16];   // t, linear rgb
 	float4 Misc;       // x gradient stops, y frame, z show bounds, w noise frame
 };
@@ -125,6 +126,8 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 			continue;
 		}
 		const float4 s1 = Fetch(uvw, P2.w);
+		// the cooler top of the flames and the smoke above them fade out toward the box top (no translucent curtain)
+		const float topFade = 1.0 - smoothstep(P9.x, 1.0, uvw.z);
 
 		// flames: emission coloured by the temperature through the gradient
 		const float fl = Sharpen(Flames(s0) * P0.x, Flames(s1) * P0.x, P2.x);
@@ -133,11 +136,11 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		// a lick's hotter inside turns yellow, its cooler edge stays orange; CoreKnee compresses the brightest emission
 		float3 col = FireGradient(u);
 		col.g = max(col.g, lerp(col.g, 0.6 * col.r, P7.x * smoothstep(P7.z, P7.w, u)));
-		float3 ef = col * pow(fl, P0.z) * P0.y;
+		float3 ef = col * pow(fl, P0.z) * P0.y * topFade;
 		ef *= rcp(1.0 + P7.y * max(ef.r, max(ef.g, ef.b)));
 
 		// smoke: absorbs; lit by the flames' light scattered over a radius (shadowed toward the flames below) and a little ambient
-		const float d = Sharpen(Smoke(s0), Smoke(s1), P2.z) * rcp(1.0 + P6.w * fl);
+		const float d = Sharpen(Smoke(s0), Smoke(s1), P2.z) * rcp(1.0 + P6.w * fl) * P9.y * topFade;
 		const float sigma = d * P3.x + fl * P3.w;
 		const float tr = exp(-sigma * dtCm);
 		float3 ls = 0;

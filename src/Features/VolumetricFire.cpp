@@ -23,6 +23,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CoreKnee,
 	FlameSharpen,
 	SizeScale,
+	IndoorSmoke,
+	TopFade,
 	HideFlameCards,
 	ShowBounds)
 
@@ -31,7 +33,8 @@ namespace
 	constexpr int kMaxFiresLimit = 32;
 	constexpr uint32_t kScanInterval = 15;  // frames between reference scans
 	constexpr float kStepVox[3] = { 2.0f, 1.25f, 0.9f };
-	constexpr float kFlameFootprint = 0.45f;  // the flames' share of the box width (the rest is smoke room)
+	constexpr float kFlameFootprint = 0.7f;   // fires closer than this share of the box width share one volume
+	constexpr float kFlameShare = 0.45f;      // the visible flames' share of the box height
 
 	std::string Lower(std::string a_s)
 	{
@@ -108,6 +111,8 @@ void VolumetricFire::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("highlight_tip"), "The brightest the fire gets; lower keeps the flame cores yellow instead of white. 0 = no limit."));
 	ImGui::SliderFloat(T(TKEY("size"), "Size"), &settings.SizeScale, 0.25f, 3.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("indoor_smoke"), "Indoor Smoke"), &settings.IndoorSmoke, 0.0f, 1.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("top_fade"), "Top Fade"), &settings.TopFade, 0.2f, 1.0f, "%.2f");
 	ImGui::Checkbox(T(TKEY("hide_cards"), "Hide Mesh Flames Where Drawn"), &settings.HideFlameCards);
 	if (!settings.Enabled || !settings.HideFlameCards)
 		UnhideAll();
@@ -290,8 +295,15 @@ namespace
 	Footprint Measure(const std::vector<RE::NiPointer<RE::NiAVObject>>& a_cards, float a_tileRatio, int a_maxTiles)
 	{
 		Footprint f;
+		std::vector<float> radii;
+		for (auto& card : a_cards)
+			radii.push_back(card->worldBound.radius);
+		std::sort(radii.begin(), radii.end());
+		const float limit = radii.empty() ? FLT_MAX : 2.5f * radii[radii.size() / 2];
 		for (auto& card : a_cards) {
 			const auto& b = card->worldBound;
+			if (b.radius > limit)
+				continue;
 			f.lo = { std::min(f.lo.x, b.center.x - b.radius), std::min(f.lo.y, b.center.y - b.radius), std::min(f.lo.z, b.center.z - b.radius) };
 			f.hi = { std::max(f.hi.x, b.center.x + b.radius), std::max(f.hi.y, b.center.y + b.radius), std::max(f.hi.z, b.center.z + b.radius) };
 		}
@@ -327,6 +339,12 @@ void VolumetricFire::LoadDetection()
 		detection.ignore = v;
 	if (auto v = SplitList(ini.GetValue("Detection", "FlameNames", nullptr)); !v.empty())
 		detection.flameNames = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "IgnoreNames", nullptr)); !v.empty())
+		detection.ignoreNames = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "IgnoreTextures", nullptr)); !v.empty())
+		detection.ignoreTextures = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "SmallFires", nullptr)); !v.empty())
+		detection.smallPatterns = v;
 	detection.scrollerRule = ini.GetBoolValue("Detection", "ScrollerRule", detection.scrollerRule);
 	detection.minFlameHeight = static_cast<float>(ini.GetDoubleValue("Detection", "MinFlameHeight", detection.minFlameHeight));
 	detection.tileRatio = static_cast<float>(ini.GetDoubleValue("Detection", "TileRatio", detection.tileRatio));
@@ -363,15 +381,22 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 			return RE::BSVisit::BSVisitControl::kContinue;
 		const std::string source = Lower(material->sourceTexturePath.empty() ? "" : material->sourceTexturePath.c_str());
 		const std::string palette = Lower(material->greyscaleTexturePath.empty() ? "" : material->greyscaleTexturePath.c_str());
+		std::string names = Lower(a_geom->name.c_str());
+		if (a_geom->parent)
+			names += "|" + Lower(a_geom->parent->name.c_str());
+		if (ContainsAny(source, detection.ignoreTextures) || ContainsAny(Lower(a_geom->name.c_str()), detection.ignoreNames))
+			return RE::BSVisit::BSVisitControl::kContinue;
 		bool flame = ContainsAny(source, detection.flameTextures) || ContainsAny(palette, detection.flameTextures);
 		const char* how = "texture";
-		if (!flame && detection.scrollerRule && effect->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kGrayscaleToPaletteColor) && effect->GetControllers()) {
-			std::string names = Lower(a_geom->name.c_str());
-			if (a_geom->parent)
-				names += "|" + Lower(a_geom->parent->name.c_str());
+		// the scroller rule: a flame strip is palette-mapped in colour AND alpha and driven by a controller (coal beds and glow
+		// cards map colour only)
+		if (!flame && detection.scrollerRule && effect->GetControllers() &&
+			effect->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kGrayscaleToPaletteColor, RE::BSShaderProperty::EShaderPropertyFlag::kGrayscaleToPaletteAlpha)) {
 			flame = ContainsAny(names, detection.flameNames);
 			how = "scroller";
 		}
+		if (flame && ContainsAny(source + "|" + palette, detection.smallPatterns))
+			a_fire.tooSmall = true;
 		if (!flame)
 			return RE::BSVisit::BSVisitControl::kContinue;
 
@@ -475,6 +500,7 @@ void VolumetricFire::ScanFires()
 		if (fire.root.get() != root) {
 			SetCardsHidden(fire, false);
 			fire.cards.clear();
+			fire.tooSmall = false;
 			fire.ref = a_ref->GetHandle();
 			fire.root.reset(root);
 			fire.kind = 0;
@@ -482,7 +508,9 @@ void VolumetricFire::ScanFires()
 			std::string found;
 			FindCards(root, fire, found);
 			const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
-			fire.tooSmall = fp.height < detection.minFlameHeight;
+			auto modelForm = base->As<RE::TESModel>();
+			const std::string modelPath = modelForm && modelForm->GetModel() ? Lower(modelForm->GetModel()) : std::string{};
+			fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
 			if (logged.insert(a_ref->GetFormID()).second) {
 				auto model = base->As<RE::TESModel>();
 				logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; {}",
@@ -565,18 +593,23 @@ void VolumetricFire::DrawFires()
 		// own point of the loop, so neighbours do not flicker in sync
 		const auto& kind = kinds[fire.kind];
 		const float radius = std::max(0.5f * (fp.tiles > 1 ? fp.width : fp.length), 1.0f);
-		const float scale = radius / std::max(kind.refFlameRadius, 1.0f) * settings.SizeScale;
-		const float step = fp.length / static_cast<float>(fp.tiles);
+		float scale = radius / std::max(kind.refFlameRadius, 1.0f) * settings.SizeScale;
+		// the visible flames (about 45 % of the box) no taller than the cards' own bound
+		scale = std::min(scale, fp.height / std::max(kFlameShare * kind.sizeUnits.z, 1.0f));
+		const float step = fp.length / static_cast<float>(fp.tiles);  // tiles sit a footprint width apart; the jitter leaves gaps
 		for (int t = 0; t < fp.tiles; t++) {
 			RE::NiPoint3 c = center;
 			const float offset = (static_cast<float>(t) + 0.5f) * step - 0.5f * fp.length;
 			if (fp.tiles > 1)
 				(fp.alongX ? c.x : c.y) += offset;
+			// each fire and tile its own height (0.8 .. 1.05): a row of fires is not one even sheet
+			const uint32_t h = (id * 2654435761u) ^ (static_cast<uint32_t>(t + 1) * 40503u);
+			const float tileScale = scale * (0.8f + 0.25f * static_cast<float>(h % 1000u) / 1000.0f);
 			Draw d;
 			d.fire = &fire;
 			d.distance = c.GetDistance(eye);
-			d.size = { kind.sizeUnits.x * scale, kind.sizeUnits.y * scale, kind.sizeUnits.z * scale };
-			d.bottom = { c.x + kind.originUnits.x * scale, c.y + kind.originUnits.y * scale, c.z - kind.anchorDrop * radius + kind.originUnits.z * scale };
+			d.size = { kind.sizeUnits.x * tileScale, kind.sizeUnits.y * tileScale, kind.sizeUnits.z * tileScale };
+			d.bottom = { c.x + kind.originUnits.x * tileScale, c.y + kind.originUnits.y * tileScale, c.z - kind.anchorDrop * radius + kind.originUnits.z * tileScale };
 			d.yaw = ref->GetAngleZ() + 1.7f * static_cast<float>(t);
 			d.phase = fire.phase + 7.3f * static_cast<float>(t);
 			draws.push_back(d);
@@ -674,6 +707,7 @@ void VolumetricFire::DrawFires()
 		// the cards' emissive hue, a quarter of the way: a blue or green fire mod reads as such, a white one changes nothing
 		const float3 tint{ 0.75f + 0.25f * d.fire->tint.x, 0.75f + 0.25f * d.fire->tint.y, 0.75f + 0.25f * d.fire->tint.z };
 		data.P[8] = { settings.Highlight, tint.x, tint.y, tint.z };
+		data.P[9] = { settings.TopFade, Util::IsInterior() ? settings.IndoorSmoke : 1.0f, 0.0f, 0.0f };
 		data.P[6].x = kStepVox[std::clamp(settings.Quality, 0, 2)];
 		data.P[6].z = kind.densityPeak;
 		data.P[1].x = kind.flamePeak;
