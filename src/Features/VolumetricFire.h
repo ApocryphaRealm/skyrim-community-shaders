@@ -72,6 +72,8 @@ struct VolumetricFire : Feature
 		float3 originUnits = { 0.0f, 0.0f, 0.0f };      // box bottom-centre offset from the anchor (game units, at scale 1)
 		float refFlameRadius = 50.0f;                    // the flame cards' bound radius that maps to scale 1
 		float anchorDrop = 0.8f;                         // anchor = card bound centre - anchorDrop x radius (z)
+		bool line = false;                               // a piece of a line of fire: tiled along a long footprint (its Y axis)
+		float refWidth = 40.0f;                          // line kinds: the flames' width (units) at scale 1
 		float3 resolution = { 64.0f, 64.0f, 128.0f };
 		float flamePeak = 1.0f, densityPeak = 1.0f;
 		float voxelCm = 1.0f;                            // the source voxel (cm): the look's per-cm values
@@ -123,6 +125,8 @@ struct VolumetricFire : Feature
 		float tileRatio = 1.8f;                          // a footprint this many times longer than wide is tiled
 		int maxTiles = 6;
 		std::vector<std::pair<std::string, float2>> overrides;  // texture substring -> (gain, speed)
+		std::vector<std::string> hearthPatterns = { "fireplace", "firepit", "hearth" };  // model substrings drawn with the line kind
+		float hearthRatio = 1.4f;                        // or a footprint this many times longer than tall
 	} detection;
 
 	std::vector<Kind> kinds;

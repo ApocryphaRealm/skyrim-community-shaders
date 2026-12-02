@@ -214,6 +214,8 @@ void VolumetricFire::LoadKinds()
 			k.originUnits = Get3(j, "originUnits", k.originUnits);
 			k.refFlameRadius = Get(j, "refFlameRadius", k.refFlameRadius);
 			k.anchorDrop = Get(j, "anchorDrop", k.anchorDrop);
+			k.line = j.value("line", false);
+			k.refWidth = Get(j, "refWidth", k.refWidth);
 			k.resolution = Get3(j, "resolution", k.resolution);
 			k.flamePeak = Get(j, "flamePeak", 1.0f);
 			k.densityPeak = Get(j, "densityPeak", 1.0f);
@@ -349,6 +351,9 @@ void VolumetricFire::LoadDetection()
 	detection.minFlameHeight = static_cast<float>(ini.GetDoubleValue("Detection", "MinFlameHeight", detection.minFlameHeight));
 	detection.tileRatio = static_cast<float>(ini.GetDoubleValue("Detection", "TileRatio", detection.tileRatio));
 	detection.maxTiles = static_cast<int>(ini.GetLongValue("Detection", "MaxTiles", detection.maxTiles));
+	if (auto v = SplitList(ini.GetValue("Kinds", "Hearth", nullptr)); !v.empty())
+		detection.hearthPatterns = v;
+	detection.hearthRatio = static_cast<float>(ini.GetDoubleValue("Kinds", "HearthRatio", detection.hearthRatio));
 	CSimpleIniA::TNamesDepend keys;
 	if (ini.GetAllKeys("Overrides", keys)) {
 		for (auto& k : keys) {
@@ -511,12 +516,22 @@ void VolumetricFire::ScanFires()
 			auto modelForm = base->As<RE::TESModel>();
 			const std::string modelPath = modelForm && modelForm->GetModel() ? Lower(modelForm->GetModel()) : std::string{};
 			fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
+			// a hearth (by model, or a footprint long against its height) burns the line kind when one is installed; the
+			// others the first round kind
+			const bool hearth = ContainsAny(modelPath, detection.hearthPatterns) || fp.length > detection.hearthRatio * fp.height;
+			fire.kind = 0;
+			for (uint32_t k = 0; k < kinds.size(); k++) {
+				if (kinds[k].line == hearth) {
+					fire.kind = k;
+					break;
+				}
+			}
 			if (logged.insert(a_ref->GetFormID()).second) {
 				auto model = base->As<RE::TESModel>();
 				logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; {}",
 					a_ref->GetFormID(), base->GetFormID(), base->GetName(), model && model->GetModel() ? model->GetModel() : "", fire.cards.size(), found,
 					fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed,
-					fire.tooSmall ? "too small - keeps its cards (torch / candle)" : "drawn");
+					fire.tooSmall ? "too small - keeps its cards (torch / candle)" : (kinds.empty() ? "drawn" : "drawn as " + kinds[fire.kind].name));
 			}
 		}
 		return RE::BSContainer::ForEachResult::kContinue;
@@ -593,15 +608,23 @@ void VolumetricFire::DrawFires()
 		// a long footprint (a hearth, a pit) is cut into tiles along its length, each a fire of the footprint's width with its
 		// own point of the loop, so neighbours do not flicker in sync
 		const auto& kind = kinds[fire.kind];
-		const float radius = std::max(0.5f * (fp.tiles > 1 ? fp.width : fp.length), 1.0f);
+		const float radius = std::max(0.5f * (fp.tiles > 1 || kind.line ? fp.width : fp.length), 1.0f);
 		float scale = radius / std::max(kind.refFlameRadius, 1.0f) * settings.SizeScale;
+		int tiles = fp.tiles;
+		float lineYaw = 0.0f;
+		if (kind.line) {
+			// a line kind: sized by the footprint's width, its pieces laid end to end along the length (its Y along the long axis)
+			scale = std::max(fp.width, 1.0f) / std::max(kind.refWidth, 1.0f) * settings.SizeScale;
+			tiles = std::clamp(static_cast<int>(std::round(fp.length / std::max(kind.sizeUnits.y * scale * 0.85f, 1.0f))), 1, std::max(detection.maxTiles, 1));
+			lineYaw = fp.alongX ? -1.5707963f : 0.0f;
+		}
 		// the visible flames (about 45 % of the box) no taller than the cards' own bound
-		scale = std::min(scale, fp.height / std::max(kFlameShare * kind.sizeUnits.z, 1.0f));
-		const float step = fp.length / static_cast<float>(fp.tiles);  // tiles sit a footprint width apart; the jitter leaves gaps
-		for (int t = 0; t < fp.tiles; t++) {
+		scale = std::min(scale, fp.height / std::max((kind.line ? 0.6f : kFlameShare) * kind.sizeUnits.z, 1.0f));
+		const float step = fp.length / static_cast<float>(tiles);  // tiles sit a footprint width apart; the jitter leaves gaps
+		for (int t = 0; t < tiles; t++) {
 			RE::NiPoint3 c = center;
 			const float offset = (static_cast<float>(t) + 0.5f) * step - 0.5f * fp.length;
-			if (fp.tiles > 1)
+			if (tiles > 1)
 				(fp.alongX ? c.x : c.y) += offset;
 			// each fire and tile its own height (0.8 .. 1.05): a row of fires is not one even sheet
 			const uint32_t h = (id * 2654435761u) ^ (static_cast<uint32_t>(t + 1) * 40503u);
@@ -611,7 +634,7 @@ void VolumetricFire::DrawFires()
 			d.distance = c.GetDistance(eye);
 			d.size = { kind.sizeUnits.x * tileScale, kind.sizeUnits.y * tileScale, kind.sizeUnits.z * tileScale };
 			d.bottom = { c.x + kind.originUnits.x * tileScale, c.y + kind.originUnits.y * tileScale, c.z - kind.anchorDrop * radius + kind.originUnits.z * tileScale };
-			d.yaw = ref->GetAngleZ() + 1.7f * static_cast<float>(t);
+			d.yaw = kind.line ? lineYaw + (t % 2 ? 3.14159265f : 0.0f) : ref->GetAngleZ() + 1.7f * static_cast<float>(t);
 			d.phase = fire.phase + 7.3f * static_cast<float>(t);
 			d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;
 			draws.push_back(d);
