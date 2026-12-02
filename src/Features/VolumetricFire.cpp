@@ -130,6 +130,10 @@ void VolumetricFire::DrawDebugSection()
 
 void VolumetricFire::SetupResources()
 {
+	if (REL::Module::IsVR()) {
+		logger::info("[VolumetricFire] not available in VR yet (single-view pass): fires keep their mesh flames");
+		return;
+	}
 	auto device = globals::d3d::device;
 
 	fireCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<FireCB>(), "VolumetricFire::FireCB");
@@ -597,7 +601,7 @@ void VolumetricFire::ScanFires()
 void VolumetricFire::DrawFires()
 {
 	drawnLastFrame = 0;
-	if (!loaded || !settings.Enabled) {
+	if (!loaded || !settings.Enabled || REL::Module::IsVR()) {
 		if (!tracked.empty()) {
 			UnhideAll();
 			tracked.clear();
