@@ -682,8 +682,7 @@ void HomePageRenderer::RenderHomePage()
 
 	// What CS is, straight at the top of the page
 	CenteredWrappedText(T("menu.home.intro",
-		"Community Shaders is the open-source, next-generation graphics framework for Skyrim: modern lighting, materials, "
-		"shader effects and post processing, built in the open and shaped by the community."));
+		"Pyre Shaders is an unofficial fork of Community Shaders 2.0.1 that adds volumetric fire and runs alongside Dynamic Terrain Deformation. It is not made or endorsed by the Community Shaders team; for the official release, see the Community Shaders Nexus page."));
 
 	// Needs Attention always heads the page, across its full width
 	RenderAttentionCard();

@@ -1,6 +1,21 @@
-<p align="center">
-  <img src="package/Interface/CommunityShaders/Icons/Community%20Shaders%20Logo/cs-logo.png#gh-dark-mode-only" alt="Community Shaders logo" width="160">
-</p>
+# Pyre Shaders
+
+**An unofficial fork of Community Shaders 2.0.1.** It adds volumetric fire (campfires, braziers and hearths drawn as a
+real volume of flame) and it runs alongside Dynamic Terrain Deformation: with DTD installed, only the Terrain Blending
+feature turns itself off, instead of the whole plugin.
+
+Pyre Shaders is not made, endorsed or supported by the Community Shaders team. Please do not take Pyre Shaders
+problems to them. The official, maintained release is on Nexus:
+https://www.nexusmods.com/skyrimspecialedition/mods/86492 and GitHub:
+https://github.com/community-shaders/skyrim-community-shaders.
+
+Source: https://github.com/ApocryphaRealm/skyrim-community-shaders/tree/pyre-shaders - licensed under the GPL-3.0
+with the exceptions in EXCEPTIONS.md (COPYING.txt). The Community Shaders name and logo belong to the Community
+Shaders team (TRADEMARKS.md); the logo and brand artwork are not included in this fork.
+
+The upstream README follows.
+
+---
 
 <h1 align="center">Skyrim Community Shaders</h1>
 

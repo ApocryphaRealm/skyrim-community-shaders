@@ -20,7 +20,7 @@ namespace NativeMenu
 	std::vector<Row> GraphicsRows()
 	{
 		std::vector<Row> rows{
-			NATIVE_MENU_HEADING(T(TKEY("heading"), "Community Shaders")),
+			NATIVE_MENU_HEADING(T(TKEY("heading"), "Pyre Shaders")),
 
 			Button(T(TKEY("open_menu"), "Open Community Shaders Menu"), &OpenCommunityShadersMenu,
 				T(TKEY("open_menu_desc"), "Opens the full Community Shaders settings window.")),

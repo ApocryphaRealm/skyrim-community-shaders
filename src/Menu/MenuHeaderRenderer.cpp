@@ -165,7 +165,7 @@ float MenuHeaderRenderer::RenderNavButtons(bool docked, ImVec2 min, float size, 
 
 std::string MenuHeaderRenderer::GetTitleText()
 {
-	return std::format("Community Shaders {}", Util::GetFormattedVersion(Plugin::VERSION));
+	return std::format("Pyre Shaders {}", Util::GetFormattedVersion(Plugin::VERSION));
 }
 
 std::string MenuHeaderRenderer::GetBuildTagText()

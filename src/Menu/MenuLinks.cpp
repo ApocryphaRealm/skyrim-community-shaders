@@ -12,11 +12,11 @@ namespace MenuLinks
 		case Link::DeveloperWiki:
 			return "https://github.com/community-shaders/skyrim-community-shaders/wiki";
 		case Link::GitHub:
-			return "https://github.com/community-shaders/skyrim-community-shaders";
+			return "https://github.com/ApocryphaRealm/skyrim-community-shaders/tree/pyre-shaders";
 		case Link::NexusMods:
 			return "https://www.nexusmods.com/skyrimspecialedition/mods/86492";
 		case Link::Discord:
-			return "https://discord.com/invite/nkrQybAsyy";
+			return "https://discord.gg/HQ53Sdzxut";
 		}
 		return "";
 	}
