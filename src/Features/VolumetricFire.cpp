@@ -318,7 +318,7 @@ namespace
 		float width = 1.0f, length = 1.0f, height = 1.0f;
 	};
 
-	Footprint Measure(const std::vector<RE::NiPointer<RE::NiAVObject>>& a_cards, float a_tileRatio, int a_maxTiles)
+	Footprint Measure(const std::vector<RE::NiAVObject*>& a_cards, float a_tileRatio, int a_maxTiles)
 	{
 		Footprint f;
 		std::vector<float> radii;
@@ -459,10 +459,23 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 	return !a_fire.cards.empty();
 }
 
+bool VolumetricFire::Alive(const Tracked& a_fire)
+{
+	if (!a_fire.root)
+		return false;
+	auto ref = a_fire.ref.get();
+	return ref && ref->Get3D() == a_fire.root;
+}
+
 void VolumetricFire::SetCardsHidden(Tracked& a_fire, bool a_hidden)
 {
 	if (a_fire.hidden == a_hidden)
 		return;
+	if (!Alive(a_fire)) {
+		// its 3D is gone (cell unloaded) or replaced: the old cards may already be freed - never touch them
+		a_fire.hidden = false;
+		return;
+	}
 	for (auto& card : a_fire.cards) {
 		if (card)
 			card->SetAppCulled(a_hidden);
@@ -527,12 +540,12 @@ void VolumetricFire::ScanFires()
 
 		auto& fire = tracked[a_ref->GetFormID()];
 		fire.seen = true;
-		if (fire.root.get() != root) {
+		if (fire.root != root) {
 			SetCardsHidden(fire, false);
 			fire.cards.clear();
 			fire.tooSmall = false;
 			fire.ref = a_ref->GetHandle();
-			fire.root.reset(root);
+			fire.root = root;
 			fire.kind = 0;
 			fire.phase = static_cast<float>((a_ref->GetFormID() * 2654435761u) % 10007u) / 10007.0f * 60.0f;
 			std::string found;
@@ -540,7 +553,7 @@ void VolumetricFire::ScanFires()
 			const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
 			if (fp.hi.z - fp.lo.z < 2.0f || fp.hi.x - fp.lo.x < 2.0f) {
 				// the 3D is attached but not placed yet (bounds still empty): sizing it now would mis-classify it - try again
-				fire.root.reset();
+				fire.root = nullptr;
 				fire.cards.clear();
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
@@ -633,7 +646,7 @@ void VolumetricFire::DrawFires()
 	std::vector<Draw> draws;
 	for (auto& [id, fire] : tracked) {
 		auto ref = fire.ref.get();
-		if (!ref || ref->Get3D() != fire.root.get() || fire.kind >= kinds.size()) {
+		if (!ref || !fire.root || ref->Get3D() != fire.root || fire.kind >= kinds.size()) {
 			SetCardsHidden(fire, false);
 			continue;
 		}

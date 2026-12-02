@@ -103,8 +103,10 @@ struct VolumetricFire : Feature
 	struct Tracked
 	{
 		RE::ObjectRefHandle ref;
-		RE::NiPointer<RE::NiAVObject> root;              // the reference's 3D when found (a new 3D = found again)
-		std::vector<RE::NiPointer<RE::NiAVObject>> cards;
+		// observers only - the game owns its scene graph: holding NiPointers kept an unloaded cell's 3D alive and its last
+		// release (and so its destruction) then ran inside our draw. Valid only while ref->Get3D() == root (Alive())
+		RE::NiAVObject* root = nullptr;                  // the reference's 3D when found (a new 3D = found again)
+		std::vector<RE::NiAVObject*> cards;
 		uint32_t kind = 0;
 		float phase = 0.0f;                              // seconds: each fire starts at its own point of the loop
 		float speed = 1.0f;                              // from the cards' scroll controllers' frequency
@@ -156,6 +158,7 @@ private:
 	void CompileShaders();
 	void ScanFires();
 	void SetCardsHidden(Tracked& a_fire, bool a_hidden);
+	static bool Alive(const Tracked& a_fire);
 	void UnhideAll();
 	void LoadDetection();
 	bool FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::string& a_found);
