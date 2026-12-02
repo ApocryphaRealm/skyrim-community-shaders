@@ -841,8 +841,16 @@ void VolumetricFire::DrawFires()
 		// a long footprint (a hearth, a pit) is cut into tiles along its length, each a fire of the footprint's width with its
 		// own point of the loop, so neighbours do not flicker in sync
 		float radius = std::max(0.5f * (fp.tiles > 1 || kind.line ? fp.width : fp.length), 1.0f);
-		if (bed.valid && !kind.line && fp.tiles == 1)
-			radius = std::min(radius, std::max(bed.radius, 8.0f));  // big vanilla cards: sized by the wood, not their spheres
+		// big vanilla cards: no wider than the wood, and no wider than the largest flame card itself (a card's bound is its
+		// half-diagonal, so its half-width is the bound over sqrt 2) - a flat coal base's bound can be wider than the fire
+		float cardRadius = 0.0f;
+		for (auto& card : fire.cards)
+			cardRadius = std::max(cardRadius, card->worldBound.radius);
+		if (bed.valid && !kind.line && fp.tiles == 1) {
+			radius = std::min(radius, std::max(bed.radius, 8.0f));
+			if (cardRadius > 1.0f)
+				radius = std::min(radius, std::max(cardRadius * 0.7071f, 8.0f));
+		}
 		float scale = radius / std::max(kind.refFlameRadius, 1.0f) * settings.SizeScale;
 		int tiles = fp.tiles;
 		float lineYaw = 0.0f;
@@ -892,8 +900,8 @@ void VolumetricFire::DrawFires()
 				d.fadeHi = (last && !flipped) || (first && flipped);
 			}
 			if (t == 0 && drawLogged.insert(id).second)
-				logger::info("[VolumetricFire] draw {:08X}: tiles {}; radius {:.0f} (bed {} r {:.0f} top {:.0f}); fp {:.0f} x {:.0f} x {:.0f}; scale {:.3f}; size {:.0f} x {:.0f} x {:.0f}; bottom ({:.0f}, {:.0f}, {:.0f}); center z {:.0f}",
-					id, tiles, radius, bed.valid ? fire.bed.size() : 0, bed.radius, bed.top, fp.width, fp.length, fp.height, scale, d.size.x, d.size.y, d.size.z, d.bottom.x, d.bottom.y, d.bottom.z, center.z);
+				logger::info("[VolumetricFire] draw {:08X}: tiles {}; radius {:.0f} (bed {} r {:.0f} top {:.0f}; card r {:.0f}); fp {:.0f} x {:.0f} x {:.0f}; scale {:.3f}; size {:.0f} x {:.0f} x {:.0f}; bottom ({:.0f}, {:.0f}, {:.0f}); center z {:.0f}",
+					id, tiles, radius, bed.valid ? fire.bed.size() : 0, bed.radius, bed.top, cardRadius, fp.width, fp.length, fp.height, scale, d.size.x, d.size.y, d.size.z, d.bottom.x, d.bottom.y, d.bottom.z, center.z);
 			draws.push_back(d);
 		}
 	}
