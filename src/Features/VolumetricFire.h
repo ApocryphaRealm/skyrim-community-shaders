@@ -108,6 +108,8 @@ struct VolumetricFire : Feature
 		// release (and so its destruction) then ran inside our draw. Valid only while ref->Get3D() == root (Alive())
 		RE::NiAVObject* root = nullptr;  // the reference's 3D when found (a new 3D = found again)
 		std::vector<RE::NiAVObject*> cards;
+		std::vector<RE::NiAVObject*> bed;  // the burning wood / coals the flames sit on (vanilla meshes): the volume's floor
+		bool particleCards = false;        // a flame is a particle emitter: its bound is where the particles fly, not the fire
 		uint32_t kind = 0;
 		float phase = 0.0f;                  // seconds: each fire starts at its own point of the loop
 		float speed = 1.0f;                  // from the cards' scroll controllers' frequency
@@ -156,6 +158,8 @@ struct VolumetricFire : Feature
 	std::vector<std::pair<RE::FormID, uint32_t>> retry;  // 3D attached but not placed yet: checked again after a few frames
 	uint32_t frameIndex = 0;
 	bool needSweep = true;
+	std::unordered_map<RE::FormID, uint8_t> noRootTries;  // loaded without its 3D yet (AE sends the event earlier): tried again
+	RE::TESObjectCELL* lastCell = nullptr;                  // compared only, never dereferenced: an interior <-> exterior change sweeps
 	double clockSeconds = 0.0;
 	int drawnLastFrame = 0;
 	bool kindsLoaded = false;

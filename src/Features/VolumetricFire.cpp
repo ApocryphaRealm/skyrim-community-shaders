@@ -407,7 +407,15 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 	float gainSum = 0.0f, speedSum = 0.0f, gainOverride = 1.0f, speedOverride = 1.0f;
 	int speedCount = 0;
 	float3 tintSum{ 0.0f, 0.0f, 0.0f };
+	a_fire.bed.clear();
+	a_fire.particleCards = false;
 	RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geom) {
+		{
+			// the bed: logs and coal shapes (any shader) - not flames, smoke, glow, heat haze or the stones
+			const std::string n = Lower(a_geom->name.c_str());
+			if (ContainsAny(n, { "coal", "log", "burningwood", "woodfire" }) && !ContainsAny(n, { "flame", "smoke", "glow", "warp", "rock", "stone" }))
+				a_fire.bed.emplace_back(a_geom);
+		}
 		auto prop = a_geom->GetGeometryRuntimeData().shaderProperty.get();
 		auto effect = prop ? netimmerse_cast<RE::BSEffectShaderProperty*>(prop) : nullptr;
 		auto material = effect ? effect->GetMaterial() : nullptr;
@@ -435,6 +443,8 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 			return RE::BSVisit::BSVisitControl::kContinue;
 
 		a_fire.cards.emplace_back(a_geom);
+		if (netimmerse_cast<RE::NiParticleSystem*>(a_geom))
+			a_fire.particleCards = true;
 		const auto& c = material->baseColor;
 		const float lum = 0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue;
 		gainSum += lum * material->baseColorScale;
@@ -501,6 +511,8 @@ void VolumetricFire::GameReset()
 	scanCountdown = 0;
 	work.clear();
 	retry.clear();
+	noRootTries.clear();
+	lastCell = nullptr;
 	needSweep = true;
 }
 
@@ -557,8 +569,18 @@ bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
 		return drop();
 	auto base = a_ref->GetBaseObject();
 	auto root = a_ref->Get3D();
+	if (base && !root && existing == tracked.end() && a_ref->GetParentCell() && a_ref->GetParentCell()->IsAttached()) {
+		// its load event came before its 3D was attached (seen on AE 1.6.1170): looked at again a few times, then left
+		auto& tries = noRootTries[a_id];
+		if (tries < 6) {
+			tries++;
+			retry.emplace_back(a_id, frameIndex + kScanInterval * tries);
+		}
+		return true;
+	}
 	if (!base || !root)
 		return drop();
+	noRootTries.erase(a_id);
 	auto known = baseHasFlames.find(base->GetFormID());
 	if (known != baseHasFlames.end() && !known->second)
 		return drop();
@@ -620,9 +642,9 @@ bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
 	if (!kindFound && fire.tooSmall)
 		fire.kind = UINT32_MAX;  // no small kind installed: keeps its cards
 	if (logged.insert(a_id).second) {
-		logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; {}",
+		logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; bed {}{}; {}",
 			a_id, base->GetFormID(), base->GetName(), modelPath, fire.cards.size(), found,
-			fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed,
+			fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed, fire.bed.size(), fire.particleCards ? ", particle flames" : "",
 			fire.kind >= kinds.size() ? std::string("torch-sized, no small kind - keeps its cards") : "drawn as " + kinds[fire.kind].name);
 	}
 	return true;
@@ -655,6 +677,14 @@ void VolumetricFire::ScanFires()
 		std::lock_guard lock(incomingLock);
 		work.insert(work.end(), incoming.begin(), incoming.end());
 		incoming.clear();
+	}
+	if (auto player = RE::PlayerCharacter::GetSingleton()) {
+		auto cell = player->GetParentCell();
+		const bool wasInterior = lastCell && lastCell->IsInteriorCell();
+		if (cell && cell != lastCell && (cell->IsInteriorCell() || wasInterior || !lastCell))
+			needSweep = true;  // a door or a coc: every loaded reference looked at once more (cheap - bases are cached)
+		if (cell)
+			lastCell = cell;
 	}
 	if (needSweep)
 		Sweep();
@@ -748,6 +778,27 @@ void VolumetricFire::DrawFires()
 		const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
 		const RE::NiPoint3 center = (fp.lo + fp.hi) * 0.5f;
 		const auto& kind = kinds[fire.kind];
+		// the bed's centre and its highest shape's middle (spheres: the centre is the best height there is)
+		struct
+		{
+			bool valid = false;
+			RE::NiPoint3 center{};
+			float top = 0.0f;
+		} bed;
+		{
+			float w = 0.0f;
+			for (auto& b : fire.bed) {
+				const auto& wb = b->worldBound;
+				if (wb.radius < 1.0f)
+					continue;
+				bed.center += wb.center * wb.radius;
+				w += wb.radius;
+				bed.top = bed.valid ? std::max(bed.top, wb.center.z) : wb.center.z;
+				bed.valid = true;
+			}
+			if (w > 0.0f)
+				bed.center = bed.center / w;
+		}
 		if (center.GetDistance(eye) > (kind.isSmall ? settings.SmallDistance : settings.MaxDistance)) {
 			SetCardsHidden(fire, false);
 			continue;
@@ -809,6 +860,14 @@ void VolumetricFire::DrawFires()
 			d.distance = c.GetDistance(eye);
 			d.size = { kind.sizeUnits.x * tileScale, kind.sizeUnits.y * tileScale, kind.sizeUnits.z * tileScale };
 			d.bottom = { c.x + kind.originUnits.x * tileScale, c.y + kind.originUnits.y * tileScale, c.z - kind.anchorDrop * radius + kind.originUnits.z * tileScale };
+			if (bed.valid) {
+				// vanilla meshes: big cards or particle emitters put the bound's centre high - the flames start in the wood
+				if (fire.particleCards && tiles == 1) {
+					d.bottom.x = bed.center.x + kind.originUnits.x * tileScale;
+					d.bottom.y = bed.center.y + kind.originUnits.y * tileScale;
+				}
+				d.bottom.z = std::min(d.bottom.z, bed.top + kind.originUnits.z * tileScale);
+			}
 			d.yaw = kind.line ? lineYaw + (t % 2 ? 3.14159265f : 0.0f) : ref->GetAngleZ() + 1.7f * static_cast<float>(t);
 			d.phase = fire.phase + 7.3f * static_cast<float>(t);
 			d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;
