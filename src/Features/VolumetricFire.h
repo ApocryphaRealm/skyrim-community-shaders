@@ -56,6 +56,8 @@ struct VolumetricFire : Feature
 		float CoreKnee = -1.0f;       // compresses the brightest samples; -1 = the kind's own
 		float FlameSharpen = -1.0f;   // the flames' unsharp-mask amount; -1 = the kind's own
 		float SizeScale = 0.8f;       // the volume's size against the flame cards it replaces
+		int MaxSmallFires = 32;       // torches / sconces: a separate, cheaper budget
+		float SmallDistance = 1500.0f;  // torches farther than this keep their cards
 		float IndoorSmoke = 0.35f;    // the smoke's density indoors (a hall fills with a red curtain otherwise)
 		float TopFade = 0.55f;        // the box height (0..1) where the flames and smoke start fading out
 		bool HideFlameCards = true;   // hide the replaced flame cards while the volume draws
@@ -73,6 +75,8 @@ struct VolumetricFire : Feature
 		float refFlameRadius = 50.0f;                    // the flame cards' bound radius that maps to scale 1
 		float anchorDrop = 0.8f;                         // anchor = card bound centre - anchorDrop x radius (z)
 		bool line = false;                               // a piece of a line of fire: tiled along a long footprint (its Y axis)
+		bool isSmall = false;                              // a torch / sconce flame: sized by the flame's height, its own budget
+		float refFlameHeight = 33.0f;                    // small kinds: the visible flame's height (units) at scale 1
 		float refWidth = 40.0f;                          // line kinds: the flames' width (units) at scale 1
 		float3 resolution = { 64.0f, 64.0f, 128.0f };
 		float flamePeak = 1.0f, densityPeak = 1.0f;
@@ -87,7 +91,7 @@ struct VolumetricFire : Feature
 		float4 BoxSize;       // xyz size (game units), w = yaw sin
 		float4 VolRes;        // xyz voxels, w = source cm per game unit (at this fire's scale)
 		float4 Screen;        // xy dynamic-resolution size, zw 1 / that
-		float4 P[10];       // P8: x highlight limit, yzw tint; P9: x top fade start, y smoke scale
+		float4 P[10];       // P8: x highlight limit, yzw tint; P9: x top fade start, y smoke scale, z/w fade at the y=0 / y=1 end
 		float4 Grad[16];
 		float4 Misc;          // x gradient stops, y frame index (debug), z show bounds, w noise frame
 	};
@@ -106,7 +110,7 @@ struct VolumetricFire : Feature
 		float speed = 1.0f;                              // from the cards' scroll controllers' frequency
 		float gain = 1.0f;                               // from the cards' emissive colour x scale
 		float3 tint = { 1.0f, 1.0f, 1.0f };              // the cards' emissive hue, lightly
-		bool tooSmall = false;                           // torch / candle sized: detected and logged, not drawn yet
+		bool tooSmall = false;                           // torch / candle sized: drawn with a small kind if one is installed
 		bool hidden = false;
 		bool seen = false;
 	};
@@ -127,6 +131,7 @@ struct VolumetricFire : Feature
 		std::vector<std::pair<std::string, float2>> overrides;  // texture substring -> (gain, speed)
 		std::vector<std::string> hearthPatterns = { "fireplace", "firepit", "hearth" };  // model substrings drawn with the line kind
 		float hearthRatio = 1.4f;                        // or a footprint this many times longer than tall
+		float smallHeightPerRadius = 0.85f;              // a single torch card's bound is its diagonal: the flame is this x its radius
 	} detection;
 
 	std::vector<Kind> kinds;

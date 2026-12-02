@@ -24,7 +24,7 @@ cbuffer FireCB : register(b0)
 	float4 P6;         // StepVox, MaxSteps, DensityPeak, SmokeClear
 	float4 P7;         // Yellow, CoreKnee, YellowLo, YellowHi
 	float4 P8;         // x highlight limit (0 = none), yzw the cards' tint
-	float4 P9;         // x top fade start (box height 0..1), y smoke scale (indoors less)
+	float4 P9;         // x top fade start (box height 0..1), y smoke scale (indoors less), z/w fade at the y=0 / y=1 end
 	float4 Grad[16];   // t, linear rgb
 	float4 Misc;       // x gradient stops, y frame, z show bounds, w noise frame
 };
@@ -127,7 +127,9 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		}
 		const float4 s1 = Fetch(uvw, P2.w);
 		// the cooler top of the flames and the smoke above them fade out toward the box top (no translucent curtain)
-		const float topFade = 1.0 - smoothstep(P9.x, 1.0, uvw.z);
+		float topFade = 1.0 - smoothstep(P9.x, 1.0, uvw.z);
+		// a line's end piece fades toward its outer end
+		topFade *= lerp(1.0, smoothstep(0.0, 0.45, uvw.y), P9.z) * lerp(1.0, smoothstep(0.0, 0.45, 1.0 - uvw.y), P9.w);
 
 		// flames: emission coloured by the temperature through the gradient
 		const float fl = Sharpen(Flames(s0) * P0.x, Flames(s1) * P0.x, P2.x);
