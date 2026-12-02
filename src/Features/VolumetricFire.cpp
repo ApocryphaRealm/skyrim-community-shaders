@@ -1,0 +1,882 @@
+#include "VolumetricFire.h"
+
+#include <DirectXTex.h>
+#include <imgui.h>
+
+#include "Deferred.h"
+#include "Features/Effects11/D3D11StateBackup.h"
+#include "Globals.h"
+#include "I18n/I18n.h"
+#include "State.h"
+#include "Utils/D3D.h"
+
+#define I18N_KEY_PREFIX "feature.volumetric_fire."
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+	VolumetricFire::Settings,
+	Enabled,
+	MaxDistance,
+	Quality,
+	MaxFires,
+	Intensity,
+	Highlight,
+	SizeScale,
+	IndoorSmoke,
+	TopFade,
+	MaxSmallFires,
+	SmallDistance,
+	HideFlameCards)
+
+namespace
+{
+	constexpr int kMaxFiresLimit = 32;
+	constexpr uint32_t kScanInterval = 15;  // frames between reference scans
+	constexpr float kStepVox[3] = { 2.0f, 1.25f, 0.9f };
+	constexpr float kFlameFootprint = 0.7f;  // fires closer than this share of the box width share one volume
+	constexpr float kFlameShare = 0.45f;     // the visible flames' share of the box height
+
+	std::string Lower(std::string a_s)
+	{
+		std::transform(a_s.begin(), a_s.end(), a_s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		std::replace(a_s.begin(), a_s.end(), '/', '\\');
+		return a_s;
+	}
+
+	float SrgbToLinear(float c)
+	{
+		c /= 255.0f;
+		return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+	}
+
+	float Get(const json& a_j, const char* a_key, float a_default)
+	{
+		auto it = a_j.find(a_key);
+		return it != a_j.end() && it->is_number() ? it->get<float>() : a_default;
+	}
+
+	float3 Get3(const json& a_j, const char* a_key, float3 a_default)
+	{
+		auto it = a_j.find(a_key);
+		if (it == a_j.end() || !it->is_array() || it->size() != 3)
+			return a_default;
+		return { (*it)[0].get<float>(), (*it)[1].get<float>(), (*it)[2].get<float>() };
+	}
+
+	// one frame: a BC7 3D texture with its mips
+	winrt::com_ptr<ID3D11ShaderResourceView> LoadVolume(const std::filesystem::path& a_path)
+	{
+		DirectX::ScratchImage image;
+		if (FAILED(DirectX::LoadFromDDSFile(a_path.c_str(), DirectX::DDS_FLAGS_NONE, nullptr, image)))
+			return nullptr;
+		if (image.GetMetadata().dimension != DirectX::TEX_DIMENSION_TEXTURE3D)
+			return nullptr;
+		winrt::com_ptr<ID3D11ShaderResourceView> srv;
+		if (FAILED(DirectX::CreateShaderResourceView(globals::d3d::device, image.GetImages(), image.GetImageCount(), image.GetMetadata(), srv.put())))
+			return nullptr;
+		return srv;
+	}
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+
+void VolumetricFire::RestoreDefaultSettings()
+{
+	settings = {};
+}
+
+void VolumetricFire::LoadSettings(json& o_json)
+{
+	settings = o_json;
+	settings.MaxFires = std::clamp(settings.MaxFires, 1, kMaxFiresLimit);
+	settings.MaxSmallFires = std::clamp(settings.MaxSmallFires, 0, 64);
+	settings.Quality = std::clamp(settings.Quality, 0, 2);
+}
+
+void VolumetricFire::SaveSettings(json& o_json)
+{
+	o_json = settings;
+}
+
+void VolumetricFire::DrawSettings()
+{
+	ImGui::Checkbox(T(TKEY("enable"), "Enable"), &settings.Enabled);
+	ImGui::SliderFloat(T(TKEY("max_distance"), "Max Distance"), &settings.MaxDistance, 500.0f, 8000.0f, "%.0f units");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("max_distance_tip"), "Fires farther than this keep their mesh flames."));
+	const char* qualities[] = { "Low", "Medium", "High" };
+	ImGui::SliderInt(T(TKEY("quality"), "Quality"), &settings.Quality, 0, 2, qualities[std::clamp(settings.Quality, 0, 2)]);
+	ImGui::SliderInt(T(TKEY("max_fires"), "Max Fires"), &settings.MaxFires, 1, kMaxFiresLimit);
+	ImGui::SliderInt(T(TKEY("max_small_fires"), "Max Torches"), &settings.MaxSmallFires, 0, 64);
+	ImGui::SliderFloat(T(TKEY("small_distance"), "Torch Distance"), &settings.SmallDistance, 200.0f, 4000.0f, "%.0f units");
+	ImGui::SliderFloat(T(TKEY("intensity"), "Intensity"), &settings.Intensity, 0.0f, 2.0f, "%.3f");
+	ImGui::SliderFloat(T(TKEY("highlight"), "Highlight Limit"), &settings.Highlight, 0.0f, 8.0f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("highlight_tip"), "The brightest the fire gets; lower keeps the flame cores yellow instead of white. 0 = no limit."));
+	ImGui::SliderFloat(T(TKEY("size"), "Size"), &settings.SizeScale, 0.25f, 3.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("indoor_smoke"), "Indoor Smoke"), &settings.IndoorSmoke, 0.0f, 1.0f, "%.2f");
+	ImGui::SliderFloat(T(TKEY("top_fade"), "Top Fade"), &settings.TopFade, 0.2f, 1.0f, "%.2f");
+	ImGui::Checkbox(T(TKEY("hide_cards"), "Hide Mesh Flames Where Drawn"), &settings.HideFlameCards);
+	if (!settings.Enabled || !settings.HideFlameCards)
+		UnhideAll();
+}
+
+void VolumetricFire::DrawDebugSection()
+{
+	ImGui::Text(T(TKEY("kinds_loaded"), "Kinds loaded: %d"), static_cast<int>(kinds.size()));
+	for (auto& k : kinds)
+		ImGui::BulletText(T(TKEY("kind_frames"), "%s: %d frames at %.0f fps"), k.name.c_str(), static_cast<int>(k.frames.size()), k.fps);
+	ImGui::Text(T(TKEY("fires_tracked"), "Fires tracked: %d, drawn last frame: %d"), static_cast<int>(tracked.size()), drawnLastFrame);
+}
+
+void VolumetricFire::SetupResources()
+{
+	auto device = globals::d3d::device;
+
+	fireCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<FireCB>(), "VolumetricFire::FireCB");
+
+	D3D11_SAMPLER_DESC samplerDesc{};
+	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+	samplerDesc.MaxAnisotropy = 1;
+	samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, volumeSampler.put()));
+	Util::SetResourceName(volumeSampler.get(), "VolumetricFire::VolumeSampler");
+
+	// rgb added, the scene behind multiplied by the smoke's transmittance (alpha); alpha left as it was
+	D3D11_BLEND_DESC blendDesc{};
+	blendDesc.RenderTarget[0].BlendEnable = TRUE;
+	blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+	blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
+	blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+	blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+	blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+	blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+	blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+	DX::ThrowIfFailed(device->CreateBlendState(&blendDesc, blendState.put()));
+	Util::SetResourceName(blendState.get(), "VolumetricFire::Blend");
+
+	D3D11_RASTERIZER_DESC rasterDesc{};
+	rasterDesc.FillMode = D3D11_FILL_SOLID;
+	rasterDesc.CullMode = D3D11_CULL_NONE;
+	rasterDesc.DepthClipEnable = FALSE;
+	rasterDesc.ScissorEnable = TRUE;
+	DX::ThrowIfFailed(device->CreateRasterizerState(&rasterDesc, rasterState.put()));
+	Util::SetResourceName(rasterState.get(), "VolumetricFire::Raster");
+
+	D3D11_DEPTH_STENCIL_DESC depthDesc{};
+	depthDesc.DepthEnable = FALSE;
+	depthDesc.StencilEnable = FALSE;
+	DX::ThrowIfFailed(device->CreateDepthStencilState(&depthDesc, depthState.put()));
+	Util::SetResourceName(depthState.get(), "VolumetricFire::DepthOff");
+
+	CompileShaders();
+	LoadKinds();
+}
+
+void VolumetricFire::ClearShaderCache()
+{
+	fireVS = nullptr;
+	firePS = nullptr;
+	CompileShaders();
+}
+
+void VolumetricFire::CompileShaders()
+{
+	if (auto vs = reinterpret_cast<ID3D11VertexShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricFire\\VolumetricFire.hlsl", {}, "vs_5_0", "MainVS")))
+		fireVS.attach(vs), Util::SetResourceName(vs, "VolumetricFire::VS");
+	if (auto ps = reinterpret_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricFire\\VolumetricFire.hlsl", {}, "ps_5_0", "MainPS")))
+		firePS.attach(ps), Util::SetResourceName(ps, "VolumetricFire::PS");
+}
+
+void VolumetricFire::LoadKinds()
+{
+	kinds.clear();
+	baseHasFlames.clear();
+	LoadDetection();
+	size_t totalBytes = 0;
+	kindsLoaded = true;
+	const std::filesystem::path root = "Data\\Shaders\\VolumetricFire";
+	std::error_code ec;
+	if (!std::filesystem::is_directory(root, ec)) {
+		logger::warn("[VolumetricFire] {} not found: no fire kinds installed", root.string());
+		return;
+	}
+	for (auto& dir : std::filesystem::directory_iterator(root, ec)) {
+		if (!dir.is_directory())
+			continue;
+		const auto name = dir.path().filename().string();
+		const auto jsonPath = dir.path() / (name + ".json");
+		if (!std::filesystem::exists(jsonPath, ec))
+			continue;
+		try {
+			std::ifstream f(jsonPath);
+			json j = json::parse(f);
+			Kind k;
+			k.name = name;
+			k.fps = Get(j, "fps", 60.0f);
+			k.sizeUnits = Get3(j, "sizeUnits", k.sizeUnits);
+			k.originUnits = Get3(j, "originUnits", k.originUnits);
+			k.refFlameRadius = Get(j, "refFlameRadius", k.refFlameRadius);
+			k.anchorDrop = Get(j, "anchorDrop", k.anchorDrop);
+			k.line = j.value("line", false);
+			k.isSmall = j.value("small", false);
+			k.refFlameHeight = Get(j, "refFlameHeight", k.refFlameHeight);
+			k.refWidth = Get(j, "refWidth", k.refWidth);
+			k.resolution = Get3(j, "resolution", k.resolution);
+			k.flamePeak = Get(j, "flamePeak", 1.0f);
+			k.densityPeak = Get(j, "densityPeak", 1.0f);
+			k.voxelCm = Get(j, "voxelCm", 1.0f);
+			const json look = j.value("look", json::object());
+			for (auto& g : look.value("Gradient", json::array())) {
+				if (g.size() == 4 && k.gradient.size() < 16)
+					k.gradient.push_back({ g[0].get<float>(), SrgbToLinear(g[1].get<float>()), SrgbToLinear(g[2].get<float>()), SrgbToLinear(g[3].get<float>()) });
+			}
+			const float3 scatter = Get3(look, "ScatterColour", { 1.0f, 0.42f, 0.12f });
+			k.p[0] = { Get(look, "FlameGain", 1.1f), Get(look, "Emission", 1.5f), Get(look, "ShapePow", 2.2f), Get(look, "Intensity", 1.0f) };
+			k.p[1] = { 0.0f, 1.0f, Get(look, "RemapRamp", 1.0f), Get(look, "GradEnd", 1.0f) };
+			k.p[2] = { Get(look, "SharpFlames", 2.0f), Get(look, "SharpTemp", 0.0f), Get(look, "SharpSmoke", 1.5f), Get(look, "SharpMip", 2.0f) };
+			k.p[3] = { Get(look, "SmokeAbsorb", 0.35f), Get(look, "SmokeAlbedo", 0.25f), Get(look, "SmokeAmbient", 0.3f), Get(look, "FlameAbsorb", 0.0f) };
+			k.p[4] = { Get(look, "ScatterGain", 6.0f), Get(look, "ScatterMip", 4.0f), Get(look, "ShadowDensity", 1.0f), Get(look, "ShadowSteps", 3.0f) };
+			k.p[5] = { scatter.x, scatter.y, scatter.z, Get(look, "ShadowVox", 12.0f) };
+			k.p[6] = { Get(look, "StepVox", 1.25f), Get(look, "MaxSteps", 256.0f), k.flamePeak, Get(look, "SmokeClear", 2.0f) };
+			k.p[7] = { Get(look, "Yellow", 0.6f), Get(look, "CoreKnee", 3.0f), Get(look, "YellowLo", 0.2f), Get(look, "YellowHi", 0.45f) };
+			if (k.gradient.size() < 2)
+				k.gradient = { { 0.0f, 0.06f, 0.01f, 0.0f }, { 1.0f, 1.0f, 0.45f, 0.1f } };
+
+			const int frames = j.value("frames", 0);
+			for (int i = 0; i < frames; i++) {
+				auto srv = LoadVolume(dir.path() / std::format("frame_{:03d}.dds", i));
+				if (!srv) {
+					logger::warn("[VolumetricFire] {}: frame {} missing or not a 3D texture", name, i);
+					break;
+				}
+				Util::SetResourceName(srv.get(), "VolumetricFire::%s frame %d", name.c_str(), i);
+				k.frames.push_back(std::move(srv));
+			}
+			if (k.frames.empty()) {
+				logger::warn("[VolumetricFire] {}: no frames, skipped", name);
+				continue;
+			}
+			size_t bytes = 0;
+			for (auto& srv : k.frames) {
+				winrt::com_ptr<ID3D11Resource> res;
+				srv->GetResource(res.put());
+				D3D11_TEXTURE3D_DESC td{};
+				if (auto tex = res.try_as<ID3D11Texture3D>()) {
+					tex->GetDesc(&td);
+					// BC7: 1 byte per voxel; every mip level counted
+					for (UINT m = 0; m < td.MipLevels; m++) {
+						const size_t w = std::max<UINT>(td.Width >> m, 1), hgt = std::max<UINT>(td.Height >> m, 1), dep = std::max<UINT>(td.Depth >> m, 1);
+						bytes += ((w + 3) / 4) * ((hgt + 3) / 4) * 16 * dep;
+					}
+				}
+			}
+			totalBytes += bytes;
+			logger::info("[VolumetricFire] kind {}: {} frames at {} fps, {:.1f} MB of video memory", name, k.frames.size(), k.fps, bytes / 1048576.0);
+			kinds.push_back(std::move(k));
+		} catch (const std::exception& e) {
+			logger::error("[VolumetricFire] {}: {}", jsonPath.string(), e.what());
+		}
+	}
+	logger::info("[VolumetricFire] {} kind(s) loaded, {:.1f} MB of video memory in all (loaded once, shared by every fire)", kinds.size(), totalBytes / 1048576.0);
+}
+
+namespace
+{
+	bool ContainsAny(const std::string& a_s, const std::vector<std::string>& a_patterns)
+	{
+		for (auto& p : a_patterns) {
+			if (!p.empty() && a_s.find(p) != std::string::npos)
+				return true;
+		}
+		return false;
+	}
+
+	std::vector<std::string> SplitList(const char* a_value)
+	{
+		std::vector<std::string> out;
+		if (!a_value)
+			return out;
+		std::stringstream ss(a_value);
+		std::string item;
+		while (std::getline(ss, item, ',')) {
+			item.erase(0, item.find_first_not_of(" \t"));
+			item.erase(item.find_last_not_of(" \t") + 1);
+			if (!item.empty())
+				out.push_back(Lower(item));
+		}
+		return out;
+	}
+
+	// the cards' union bound and what it maps to: a fire may be long (a hearth, a pit) and is then cut into tiles
+	struct Footprint
+	{
+		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		int tiles = 1;
+		bool alongX = true;
+		float width = 1.0f, length = 1.0f, height = 1.0f;
+	};
+
+	Footprint Measure(const std::vector<RE::NiAVObject*>& a_cards, float a_tileRatio, int a_maxTiles)
+	{
+		Footprint f;
+		std::vector<float> radii;
+		for (auto& card : a_cards)
+			radii.push_back(card->worldBound.radius);
+		std::sort(radii.begin(), radii.end());
+		const float limit = radii.empty() ? FLT_MAX : 2.5f * radii[radii.size() / 2];
+		for (auto& card : a_cards) {
+			const auto& b = card->worldBound;
+			if (b.radius > limit)
+				continue;
+			f.lo = { std::min(f.lo.x, b.center.x - b.radius), std::min(f.lo.y, b.center.y - b.radius), std::min(f.lo.z, b.center.z - b.radius) };
+			f.hi = { std::max(f.hi.x, b.center.x + b.radius), std::max(f.hi.y, b.center.y + b.radius), std::max(f.hi.z, b.center.z + b.radius) };
+		}
+		const float ex = std::max(f.hi.x - f.lo.x, 1.0f), ey = std::max(f.hi.y - f.lo.y, 1.0f);
+		f.alongX = ex >= ey;
+		f.length = std::max(ex, ey);
+		f.width = std::min(ex, ey);
+		f.height = std::max(f.hi.z - f.lo.z, 1.0f);
+		if (f.length > a_tileRatio * f.width)
+			f.tiles = std::clamp(static_cast<int>(std::round(f.length / f.width)), 2, std::max(a_maxTiles, 2));
+		return f;
+	}
+}
+
+void VolumetricFire::LoadDetection()
+{
+	detection = {};
+	const std::filesystem::path path = "Data\\Shaders\\VolumetricFire\\Detection.ini";
+	std::error_code ec;
+	if (!std::filesystem::exists(path, ec)) {
+		logger::info("[VolumetricFire] no Detection.ini: built-in flame detection");
+		return;
+	}
+	CSimpleIniA ini;
+	ini.SetUnicode();
+	if (ini.LoadFile(path.string().c_str()) < 0) {
+		logger::warn("[VolumetricFire] Detection.ini unreadable: built-in flame detection");
+		return;
+	}
+	if (auto v = SplitList(ini.GetValue("Detection", "FlameTextures", nullptr)); !v.empty())
+		detection.flameTextures = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "Ignore", nullptr)); !v.empty())
+		detection.ignore = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "FlameNames", nullptr)); !v.empty())
+		detection.flameNames = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "IgnoreNames", nullptr)); !v.empty())
+		detection.ignoreNames = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "IgnoreTextures", nullptr)); !v.empty())
+		detection.ignoreTextures = v;
+	if (auto v = SplitList(ini.GetValue("Detection", "SmallFires", nullptr)); !v.empty())
+		detection.smallPatterns = v;
+	detection.scrollerRule = ini.GetBoolValue("Detection", "ScrollerRule", detection.scrollerRule);
+	detection.minFlameHeight = static_cast<float>(ini.GetDoubleValue("Detection", "MinFlameHeight", detection.minFlameHeight));
+	detection.tileRatio = static_cast<float>(ini.GetDoubleValue("Detection", "TileRatio", detection.tileRatio));
+	detection.maxTiles = static_cast<int>(ini.GetLongValue("Detection", "MaxTiles", detection.maxTiles));
+	if (auto v = SplitList(ini.GetValue("Kinds", "Hearth", nullptr)); !v.empty())
+		detection.hearthPatterns = v;
+	detection.hearthRatio = static_cast<float>(ini.GetDoubleValue("Kinds", "HearthRatio", detection.hearthRatio));
+	detection.smallHeightPerRadius = static_cast<float>(ini.GetDoubleValue("Kinds", "SmallHeightPerRadius", detection.smallHeightPerRadius));
+	CSimpleIniA::TNamesDepend keys;
+	if (ini.GetAllKeys("Overrides", keys)) {
+		for (auto& k : keys) {
+			auto values = SplitList(ini.GetValue("Overrides", k.pItem, ""));
+			float2 gs{ 1.0f, 1.0f };
+			if (values.size() > 0)
+				gs.x = std::stof(values[0]);
+			if (values.size() > 1)
+				gs.y = std::stof(values[1]);
+			detection.overrides.emplace_back(Lower(k.pItem), gs);
+		}
+	}
+	logger::info("[VolumetricFire] Detection.ini: {} flame texture patterns, {} ignore patterns, {} overrides, scroller rule {}",
+		detection.flameTextures.size(), detection.ignore.size(), detection.overrides.size(), detection.scrollerRule);
+}
+
+// the flame cards of one reference's 3D: effect-shader geometry whose source or palette texture is a known flame texture,
+// or (the scroller rule) a palette-mapped effect card driven by a float controller whose name says flame / fire. The
+// mapping data comes off them: emissive gain, scroll speed, tint
+bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::string& a_found)
+{
+	float gainSum = 0.0f, speedSum = 0.0f, gainOverride = 1.0f, speedOverride = 1.0f;
+	int speedCount = 0;
+	float3 tintSum{ 0.0f, 0.0f, 0.0f };
+	RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geom) {
+		auto prop = a_geom->GetGeometryRuntimeData().shaderProperty.get();
+		auto effect = prop ? netimmerse_cast<RE::BSEffectShaderProperty*>(prop) : nullptr;
+		auto material = effect ? effect->GetMaterial() : nullptr;
+		if (!material)
+			return RE::BSVisit::BSVisitControl::kContinue;
+		const std::string source = Lower(material->sourceTexturePath.empty() ? "" : material->sourceTexturePath.c_str());
+		const std::string palette = Lower(material->greyscaleTexturePath.empty() ? "" : material->greyscaleTexturePath.c_str());
+		std::string names = Lower(a_geom->name.c_str());
+		if (a_geom->parent)
+			names += "|" + Lower(a_geom->parent->name.c_str());
+		if (ContainsAny(source, detection.ignoreTextures) || ContainsAny(Lower(a_geom->name.c_str()), detection.ignoreNames))
+			return RE::BSVisit::BSVisitControl::kContinue;
+		bool flame = ContainsAny(source, detection.flameTextures) || ContainsAny(palette, detection.flameTextures);
+		const char* how = "texture";
+		// the scroller rule: a flame strip is palette-mapped in colour AND alpha and driven by a controller (coal beds and glow
+		// cards map colour only)
+		if (!flame && detection.scrollerRule && effect->GetControllers() &&
+			effect->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kGrayscaleToPaletteColor, RE::BSShaderProperty::EShaderPropertyFlag::kGrayscaleToPaletteAlpha)) {
+			flame = ContainsAny(names, detection.flameNames);
+			how = "scroller";
+		}
+		if (flame && ContainsAny(source + "|" + palette, detection.smallPatterns))
+			a_fire.tooSmall = true;
+		if (!flame)
+			return RE::BSVisit::BSVisitControl::kContinue;
+
+		a_fire.cards.emplace_back(a_geom);
+		const auto& c = material->baseColor;
+		const float lum = 0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue;
+		gainSum += lum * material->baseColorScale;
+		const float peak = std::max({ c.red, c.green, c.blue, 1e-3f });
+		tintSum = { tintSum.x + c.red / peak, tintSum.y + c.green / peak, tintSum.z + c.blue / peak };
+		for (auto ctrl = effect->GetControllers(); ctrl; ctrl = ctrl->GetNext()) {
+			if (ctrl->frequency > 0.0f) {
+				speedSum += ctrl->frequency;
+				speedCount++;
+			}
+		}
+		for (auto& [pattern, gs] : detection.overrides) {
+			if (source.find(pattern) != std::string::npos || palette.find(pattern) != std::string::npos) {
+				gainOverride = gs.x;
+				speedOverride = gs.y;
+			}
+		}
+		if (a_found.size() < 400)
+			a_found += std::format("{}'{}' {} ({}){}", a_found.empty() ? "" : ", ", a_geom->name.c_str(), source.empty() ? palette : source, how, "");
+		return RE::BSVisit::BSVisitControl::kContinue;
+	});
+	const float n = static_cast<float>(std::max<size_t>(a_fire.cards.size(), 1));
+	a_fire.gain = std::clamp(std::sqrt(std::max(gainSum / n, 0.0f)), 0.5f, 2.0f) * gainOverride;
+	a_fire.speed = (speedCount ? std::clamp(speedSum / speedCount, 0.5f, 2.0f) : 1.0f) * speedOverride;
+	a_fire.tint = { tintSum.x / n, tintSum.y / n, tintSum.z / n };
+	return !a_fire.cards.empty();
+}
+
+bool VolumetricFire::Alive(const Tracked& a_fire)
+{
+	if (!a_fire.root)
+		return false;
+	auto ref = a_fire.ref.get();
+	return ref && ref->Get3D() == a_fire.root;
+}
+
+void VolumetricFire::SetCardsHidden(Tracked& a_fire, bool a_hidden)
+{
+	if (a_fire.hidden == a_hidden)
+		return;
+	if (!Alive(a_fire)) {
+		// its 3D is gone (cell unloaded) or replaced: the old cards may already be freed - never touch them
+		a_fire.hidden = false;
+		return;
+	}
+	for (auto& card : a_fire.cards) {
+		if (card)
+			card->SetAppCulled(a_hidden);
+	}
+	a_fire.hidden = a_hidden;
+}
+
+void VolumetricFire::UnhideAll()
+{
+	for (auto& [id, fire] : tracked)
+		SetCardsHidden(fire, false);
+}
+
+void VolumetricFire::GameReset()
+{
+	UnhideAll();
+	tracked.clear();
+	logged.clear();
+	scanCountdown = 0;
+}
+
+// the loaded references near the camera whose 3D carries flame cards: found from the cards themselves (no mesh list), each
+// base form checked once; new fires tracked (and logged once), gone ones dropped with their cards shown again
+void VolumetricFire::ScanFires()
+{
+	auto tes = RE::TES::GetSingleton();
+	auto player = RE::PlayerCharacter::GetSingleton();
+	if (!tes || !player || !player->GetParentCell())
+		return;
+
+	for (auto& [id, fire] : tracked)
+		fire.seen = false;
+
+	int newBases = 0;
+	const float radius = settings.MaxDistance * 1.25f;
+	tes->ForEachReferenceInRange(player, radius, [&](RE::TESObjectREFR* a_ref) {
+		if (!a_ref || a_ref->IsDisabled() || a_ref->IsDeleted() || a_ref->Is(RE::FormType::ActorCharacter))
+			return RE::BSContainer::ForEachResult::kContinue;
+		auto base = a_ref->GetBaseObject();
+		auto root = a_ref->Get3D();
+		if (!base || !root)
+			return RE::BSContainer::ForEachResult::kContinue;
+		auto known = baseHasFlames.find(base->GetFormID());
+		if (known != baseHasFlames.end() && !known->second)
+			return RE::BSContainer::ForEachResult::kContinue;
+		if (known == baseHasFlames.end()) {
+			if (newBases >= 64)  // spread a first look at a crowded area over several scans
+				return RE::BSContainer::ForEachResult::kContinue;
+			newBases++;
+			auto model = base->As<RE::TESModel>();
+			const std::string path = model && model->GetModel() ? Lower(model->GetModel()) : std::string{};
+			if (path.empty() || ContainsAny(path, detection.ignore)) {
+				baseHasFlames[base->GetFormID()] = false;
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			Tracked probe;
+			std::string found;
+			baseHasFlames[base->GetFormID()] = FindCards(root, probe, found);
+			if (probe.cards.empty())
+				return RE::BSContainer::ForEachResult::kContinue;
+		}
+
+		auto& fire = tracked[a_ref->GetFormID()];
+		fire.seen = true;
+		if (fire.root != root) {
+			SetCardsHidden(fire, false);
+			fire.cards.clear();
+			fire.tooSmall = false;
+			fire.ref = a_ref->GetHandle();
+			fire.root = root;
+			fire.kind = 0;
+			fire.phase = static_cast<float>((a_ref->GetFormID() * 2654435761u) % 10007u) / 10007.0f * 60.0f;
+			std::string found;
+			FindCards(root, fire, found);
+			const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
+			if (fp.hi.z - fp.lo.z < 2.0f || fp.hi.x - fp.lo.x < 2.0f) {
+				// the 3D is attached but not placed yet (bounds still empty): sizing it now would mis-classify it - try again
+				fire.root = nullptr;
+				fire.cards.clear();
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			auto modelForm = base->As<RE::TESModel>();
+			const std::string modelPath = modelForm && modelForm->GetModel() ? Lower(modelForm->GetModel()) : std::string{};
+			fire.tooSmall = fire.tooSmall || fp.height < detection.minFlameHeight || ContainsAny(modelPath, detection.smallPatterns);
+			// a hearth (by model, or a footprint long against its height) burns the line kind when one is installed; the
+			// others the first round kind
+			const bool hearth = !fire.tooSmall && (ContainsAny(modelPath, detection.hearthPatterns) || fp.length > detection.hearthRatio * fp.height);
+			fire.kind = 0;
+			bool kindFound = false;
+			for (uint32_t k = 0; k < kinds.size(); k++) {
+				if (kinds[k].isSmall == fire.tooSmall && (kinds[k].isSmall || kinds[k].line == hearth)) {
+					fire.kind = k;
+					kindFound = true;
+					break;
+				}
+			}
+			if (!kindFound && fire.tooSmall)
+				fire.kind = UINT32_MAX;  // no small kind installed: keeps its cards
+			if (logged.insert(a_ref->GetFormID()).second) {
+				auto model = base->As<RE::TESModel>();
+				logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; {}",
+					a_ref->GetFormID(), base->GetFormID(), base->GetName(), model && model->GetModel() ? model->GetModel() : "", fire.cards.size(), found,
+					fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed,
+					fire.kind >= kinds.size() ? std::string("torch-sized, no small kind - keeps its cards") : "drawn as " + kinds[fire.kind].name);
+			}
+		}
+		return RE::BSContainer::ForEachResult::kContinue;
+	});
+
+	for (auto it = tracked.begin(); it != tracked.end();) {
+		if (!it->second.seen || it->second.cards.empty()) {
+			SetCardsHidden(it->second, false);
+			it = tracked.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void VolumetricFire::DrawFires()
+{
+	drawnLastFrame = 0;
+	if (!loaded || !settings.Enabled) {
+		if (!tracked.empty()) {
+			UnhideAll();
+			tracked.clear();
+		}
+		return;
+	}
+	if (!kindsLoaded)
+		LoadKinds();
+	if (kinds.empty() || !fireCB || !fireVS || !firePS) {
+		if (!tracked.empty()) {
+			UnhideAll();
+			tracked.clear();
+		}
+		return;
+	}
+	if (globals::state->IsFullScreenMenuOpen())
+		return;
+
+	clockSeconds += globals::game::deltaTime ? static_cast<double>(*globals::game::deltaTime) : 1.0 / 60.0;
+
+	if (scanCountdown == 0) {
+		ScanFires();
+		scanCountdown = kScanInterval;
+	}
+	scanCountdown--;
+
+	// the nearest fires within range, with their boxes; the others show their mesh flames
+	const auto& fb = globals::game::frameBufferCached;
+	const float4 eye4 = fb.GetCameraPosAdjust();
+	const RE::NiPoint3 eye{ eye4.x, eye4.y, eye4.z };
+
+	struct Draw
+	{
+		Tracked* fire;
+		float distance;
+		RE::NiPoint3 bottom;  // world
+		float3 size;
+		float yaw;
+		float phase;
+		float gain;            // this fire / tile's own brightness (0.85 .. 1.1): a row of fires is not one even band
+		bool isSmall = false;  // a torch: its own budget, not merged with neighbours
+		bool fadeLo = false;   // a line's end piece: fade toward its y = 0 / y = 1 end
+		bool fadeHi = false;
+	};
+	std::vector<Draw> draws;
+	for (auto& [id, fire] : tracked) {
+		auto ref = fire.ref.get();
+		if (!ref || !fire.root || ref->Get3D() != fire.root || fire.kind >= kinds.size()) {
+			SetCardsHidden(fire, false);
+			continue;
+		}
+		const auto fp = Measure(fire.cards, detection.tileRatio, detection.maxTiles);
+		const RE::NiPoint3 center = (fp.lo + fp.hi) * 0.5f;
+		const auto& kind = kinds[fire.kind];
+		if (center.GetDistance(eye) > (kind.isSmall ? settings.SmallDistance : settings.MaxDistance)) {
+			SetCardsHidden(fire, false);
+			continue;
+		}
+		if (kind.isSmall) {
+			// a torch: the flame's real height from its card (the card's bound is its diagonal, inflated), anchored at the
+			// flame's foot, one volume, no tiles
+			float cardRadius = 0.0f;
+			RE::NiPoint3 cardCenter{};
+			for (auto& card : fire.cards) {
+				if (card->worldBound.radius > cardRadius) {
+					cardRadius = card->worldBound.radius;
+					cardCenter = card->worldBound.center;
+				}
+			}
+			const float flameHeight = std::max(cardRadius * detection.smallHeightPerRadius, 1.0f);
+			const float scale = flameHeight / std::max(kind.refFlameHeight, 1.0f) * settings.SizeScale / 0.8f;
+			Draw d;
+			d.fire = &fire;
+			d.distance = cardCenter.GetDistance(eye);
+			d.size = { kind.sizeUnits.x * scale, kind.sizeUnits.y * scale, kind.sizeUnits.z * scale };
+			d.bottom = { cardCenter.x, cardCenter.y, cardCenter.z - kind.anchorDrop * flameHeight + kind.originUnits.z * scale };
+			d.yaw = ref->GetAngleZ();
+			d.phase = fire.phase;
+			d.gain = 1.0f;
+			d.isSmall = true;
+			draws.push_back(d);
+			continue;
+		}
+		// a long footprint (a hearth, a pit) is cut into tiles along its length, each a fire of the footprint's width with its
+		// own point of the loop, so neighbours do not flicker in sync
+		const float radius = std::max(0.5f * (fp.tiles > 1 || kind.line ? fp.width : fp.length), 1.0f);
+		float scale = radius / std::max(kind.refFlameRadius, 1.0f) * settings.SizeScale;
+		int tiles = fp.tiles;
+		float lineYaw = 0.0f;
+		float length = fp.length;
+		if (kind.line) {
+			// a line kind: the burning area only - the cards' bound is inflated by their spheres, so it is narrowed (60 %) and
+			// its ends inset (15 % each); pieces laid end to end along the length (the kind's Y along the long axis)
+			length = 0.7f * fp.length;
+			scale = std::max(0.6f * fp.width, 1.0f) / std::max(kind.refWidth, 1.0f) * settings.SizeScale;
+			tiles = std::clamp(static_cast<int>(std::round(length / std::max(kind.sizeUnits.y * scale * 0.85f, 1.0f))), 1, std::max(detection.maxTiles, 1));
+			lineYaw = fp.alongX ? -1.5707963f : 0.0f;
+		}
+		// the visible flames no taller than the cards' own bound (a hearth's flames fill about half its box, a campfire's 45 %;
+		// the bound is a sphere's, so a hearth takes 75 % of it)
+		scale = std::min(scale, (kind.line ? 0.75f : 1.0f) * fp.height / std::max((kind.line ? 0.5f : kFlameShare) * kind.sizeUnits.z, 1.0f));
+		const float step = length / static_cast<float>(tiles);  // tiles sit a footprint width apart; the jitter leaves gaps
+		for (int t = 0; t < tiles; t++) {
+			RE::NiPoint3 c = center;
+			const float offset = (static_cast<float>(t) + 0.5f) * step - 0.5f * length;
+			if (tiles > 1)
+				(fp.alongX ? c.x : c.y) += offset;
+			// each fire and tile its own height (0.8 .. 1.05): a row of fires is not one even sheet
+			const uint32_t h = (id * 2654435761u) ^ (static_cast<uint32_t>(t + 1) * 40503u);
+			const float tileScale = scale * (0.8f + 0.25f * static_cast<float>(h % 1000u) / 1000.0f);
+			Draw d;
+			d.fire = &fire;
+			d.distance = c.GetDistance(eye);
+			d.size = { kind.sizeUnits.x * tileScale, kind.sizeUnits.y * tileScale, kind.sizeUnits.z * tileScale };
+			d.bottom = { c.x + kind.originUnits.x * tileScale, c.y + kind.originUnits.y * tileScale, c.z - kind.anchorDrop * radius + kind.originUnits.z * tileScale };
+			d.yaw = kind.line ? lineYaw + (t % 2 ? 3.14159265f : 0.0f) : ref->GetAngleZ() + 1.7f * static_cast<float>(t);
+			d.phase = fire.phase + 7.3f * static_cast<float>(t);
+			d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;
+			// a line's two end pieces fade out toward their outer end (no full-height tongues leaning out at the ends); a piece
+			// turned round (odd t) has its outer end at the other side of its box
+			if (kind.line) {
+				const bool first = t == 0, last = t == tiles - 1;
+				const bool flipped = (t % 2) != 0;
+				d.fadeLo = (first && !flipped) || (last && flipped);
+				d.fadeHi = (last && !flipped) || (first && flipped);
+			}
+			draws.push_back(d);
+		}
+	}
+	std::sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) { return a.distance < b.distance; });
+	// fires stacked on one spot (a long fire pit is several overlapping Embers fires) share one volume: a fire whose anchor
+	// lies inside an already kept fire's flame footprint is not drawn again, but its cards are still hidden (the neighbour
+	// covers it) - otherwise the overlapping volumes add up to an over-bright blob
+	std::vector<Draw> kept;
+	std::vector<Tracked*> covered;
+	int smallKept = 0;
+	for (auto& d : draws) {
+		if (d.isSmall) {
+			if (smallKept < settings.MaxSmallFires) {
+				kept.push_back(d);
+				smallKept++;
+			} else {
+				SetCardsHidden(*d.fire, false);
+			}
+			continue;
+		}
+		bool overlaps = false;
+		for (auto& k : kept) {
+			if (k.fire == d.fire || k.isSmall)
+				continue;
+			const float dx = d.bottom.x - k.bottom.x, dy = d.bottom.y - k.bottom.y;
+			const float r = 0.5f * kFlameFootprint * std::min(d.size.x, k.size.x);
+			if (dx * dx + dy * dy < r * r) {
+				overlaps = true;
+				break;
+			}
+		}
+		if (overlaps)
+			covered.push_back(d.fire);
+		else if (kept.size() - static_cast<size_t>(smallKept) < static_cast<size_t>(settings.MaxFires))
+			kept.push_back(d);
+		else
+			SetCardsHidden(*d.fire, false);
+	}
+	draws.swap(kept);
+	for (auto& d : draws)
+		SetCardsHidden(*d.fire, settings.HideFlameCards);
+	for (auto* f : covered)
+		SetCardsHidden(*f, settings.HideFlameCards && !draws.empty());
+	if (draws.empty())
+		return;
+
+	// far to near: each pass blends over the ones behind it
+	std::reverse(draws.begin(), draws.end());
+
+	auto context = globals::d3d::context;
+	auto renderer = globals::game::renderer;
+	auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+	D3D11_TEXTURE2D_DESC mainDesc{};
+	main.texture->GetDesc(&mainDesc);
+	const float2 dyn = Util::ConvertToDynamic(float2{ static_cast<float>(mainDesc.Width), static_cast<float>(mainDesc.Height) });
+
+	Effects11Util::D3D11FullStateBackup backup;
+	backup.Save(context);
+
+	globals::profiler->BeginPass("VolumetricFire");
+
+	D3D11_VIEWPORT viewport{ 0.0f, 0.0f, dyn.x, dyn.y, 0.0f, 1.0f };
+	context->RSSetViewports(1, &viewport);
+	context->RSSetState(rasterState.get());
+	ID3D11RenderTargetView* rtv = main.RTV;
+	context->OMSetRenderTargets(1, &rtv, nullptr);
+	context->OMSetBlendState(blendState.get(), nullptr, 0xFFFFFFFF);
+	context->OMSetDepthStencilState(depthState.get(), 0);
+	context->IASetInputLayout(nullptr);
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	context->IASetVertexBuffers(0, 0, nullptr, nullptr, nullptr);
+	context->VSSetShader(fireVS.get(), nullptr, 0);
+	context->PSSetShader(firePS.get(), nullptr, 0);
+	ID3D11Buffer* frameBuffer = *globals::game::perFrame.get();
+	context->PSSetConstantBuffers(12, 1, &frameBuffer);
+	ID3D11Buffer* cb = fireCB->CB();
+	context->PSSetConstantBuffers(0, 1, &cb);
+	ID3D11SamplerState* sampler = volumeSampler.get();
+	context->PSSetSamplers(0, 1, &sampler);
+	ID3D11ShaderResourceView* depthSRV = Util::GetCurrentSceneDepthSRV(false);
+
+	const Matrix& viewProj = fb.GetCameraViewProj();
+	for (auto& d : draws) {
+		const auto& kind = kinds[d.fire->kind];
+		const double t = clockSeconds * d.fire->speed + d.phase;
+		const uint32_t frame = static_cast<uint32_t>(t * kind.fps) % static_cast<uint32_t>(kind.frames.size());
+
+		FireCB data{};
+		const float c = std::cos(d.yaw), s = std::sin(d.yaw);
+		data.BoxCenter = { d.bottom.x - eye.x, d.bottom.y - eye.y, d.bottom.z - eye.z, c };
+		data.BoxSize = { d.size.x, d.size.y, d.size.z, s };
+		// the look's per-cm values stay per source cm: cm of the source volume per game unit at this fire's size
+		const float cmPerUnit = kind.resolution.z * kind.voxelCm / std::max(d.size.z, 1.0f);
+		data.VolRes = { kind.resolution.x, kind.resolution.y, kind.resolution.z, cmPerUnit };
+		data.Screen = { dyn.x, dyn.y, 1.0f / dyn.x, 1.0f / dyn.y };
+		for (int i = 0; i < 8; i++)
+			data.P[i] = kind.p[i];
+		data.P[0].w *= settings.Intensity * d.fire->gain * d.gain;
+		// the cards' emissive hue, a quarter of the way: a blue or green fire mod reads as such, a white one changes nothing
+		const float3 tint{ 0.75f + 0.25f * d.fire->tint.x, 0.75f + 0.25f * d.fire->tint.y, 0.75f + 0.25f * d.fire->tint.z };
+		data.P[8] = { settings.Highlight, tint.x, tint.y, tint.z };
+		data.P[9] = { settings.TopFade, Util::IsInterior() ? settings.IndoorSmoke : 1.0f, d.fadeLo ? 1.0f : 0.0f, d.fadeHi ? 1.0f : 0.0f };
+		// torches march at the low step and without the smoke shadow taps: dozens of sconces stay cheap
+		data.P[6].x = kStepVox[d.isSmall ? 0 : std::clamp(settings.Quality, 0, 2)];
+		if (d.isSmall)
+			data.P[4].w = 0.0f;
+		data.P[6].z = kind.densityPeak;
+		data.P[1].x = kind.flamePeak;
+		for (size_t i = 0; i < kind.gradient.size(); i++)
+			data.Grad[i] = kind.gradient[i];
+		data.Misc = { static_cast<float>(kind.gradient.size()), static_cast<float>(frame), 0.0f, static_cast<float>(globals::state->frameCount % 64u) };
+		fireCB->Update(data);
+
+		// the box's screen rectangle (the whole screen when a corner is behind the camera)
+		D3D11_RECT rect{ 0, 0, static_cast<LONG>(dyn.x), static_cast<LONG>(dyn.y) };
+		{
+			float2 smin{ FLT_MAX, FLT_MAX }, smax{ -FLT_MAX, -FLT_MAX };
+			bool behind = false;
+			for (int i = 0; i < 8 && !behind; i++) {
+				const float lx = ((i & 1) ? 0.5f : -0.5f) * d.size.x, ly = ((i & 2) ? 0.5f : -0.5f) * d.size.y, lz = (i & 4) ? d.size.z : 0.0f;
+				const float3 p{ data.BoxCenter.x + c * lx - s * ly, data.BoxCenter.y + s * lx + c * ly, data.BoxCenter.z + lz };
+				const float4 h = float4::Transform(float4{ p.x, p.y, p.z, 1.0f }, viewProj.Transpose());
+				if (h.w <= 1.0f) {
+					behind = true;
+					break;
+				}
+				const float2 ndc{ h.x / h.w, h.y / h.w };
+				smin = { std::min(smin.x, ndc.x), std::min(smin.y, ndc.y) };
+				smax = { std::max(smax.x, ndc.x), std::max(smax.y, ndc.y) };
+			}
+			if (!behind) {
+				if (smax.x < -1.0f || smin.x > 1.0f || smax.y < -1.0f || smin.y > 1.0f)
+					continue;  // off screen
+				rect.left = static_cast<LONG>(std::floor((std::clamp(smin.x, -1.0f, 1.0f) * 0.5f + 0.5f) * dyn.x));
+				rect.right = static_cast<LONG>(std::ceil((std::clamp(smax.x, -1.0f, 1.0f) * 0.5f + 0.5f) * dyn.x));
+				rect.top = static_cast<LONG>(std::floor((0.5f - std::clamp(smax.y, -1.0f, 1.0f) * 0.5f) * dyn.y));
+				rect.bottom = static_cast<LONG>(std::ceil((0.5f - std::clamp(smin.y, -1.0f, 1.0f) * 0.5f) * dyn.y));
+			}
+		}
+		context->RSSetScissorRects(1, &rect);
+
+		ID3D11ShaderResourceView* srvs[2]{ depthSRV, kind.frames[frame].get() };
+		context->PSSetShaderResources(0, 2, srvs);
+		context->Draw(3, 0);
+		drawnLastFrame++;
+	}
+
+	ID3D11ShaderResourceView* nullSRVs[2]{};
+	context->PSSetShaderResources(0, 2, nullSRVs);
+	globals::profiler->EndPass();
+
+	backup.Restore(context);
+	backup.Release();
+}
+
+#undef I18N_KEY_PREFIX
