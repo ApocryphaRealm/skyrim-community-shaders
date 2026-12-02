@@ -908,9 +908,13 @@ void VolumetricFire::DrawFires()
 	// fires stacked on one spot (a long fire pit is several overlapping Embers fires) share one volume: a fire whose anchor
 	// lies inside an already kept fire's flame footprint is not drawn again, but its cards are still hidden (the neighbour
 	// covers it) - otherwise the overlapping volumes add up to an over-bright blob. Which one survives must not depend on
-	// the camera (nearest-first made the volume flip between two fires' places as the view turned): the largest first,
-	// ties by position; only then the survivors are ranked by distance for the fire limits
+	// the camera (nearest-first made the volume flip between two fires' places as the view turned): the lowest first, so
+	// the fire that sits in the logs wins over one stacked above them (a fire placed higher on the pile otherwise floats
+	// over it), then the largest, ties by position; only then the survivors are ranked by distance for the fire limits
 	std::sort(draws.begin(), draws.end(), [](const Draw& a, const Draw& b) {
+		const float az = std::floor(a.bottom.z), bz = std::floor(b.bottom.z);  // whole units: a strict weak order
+		if (az != bz)
+			return az < bz;
 		if (a.size.x != b.size.x)
 			return a.size.x > b.size.x;
 		if (a.bottom.x != b.bottom.x)
