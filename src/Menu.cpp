@@ -849,9 +849,9 @@ void Menu::DrawSettings()
 	ImGui::SetNextWindowPos(Util::GetNativeViewportSizeScaled(0.5f), layoutCond, ImVec2(0.5f, 0.5f));
 	ImGui::SetNextWindowSize(Util::GetNativeViewportSizeScaled(0.8f), layoutCond);
 	resetLayout = false;
-	const auto versionStr = Util::GetFormattedVersion(Plugin::VERSION);
+	const auto versionStr = Util::GetFormattedVersion(Plugin::PYRE_VERSION);
 	auto* i18n = I18n::GetSingleton();
-	const auto displayTitle = Plugin::BUILD_DESCRIBE == std::format("v{}", versionStr) ?
+	const auto displayTitle = Plugin::BUILD_DESCRIBE == std::format("pyre-v{}", versionStr) ?
 	                              i18n->Format("menu.window_title", { { "version", versionStr } }, "Pyre Shaders {version}") :
 	                              i18n->Format("menu.window_title_dev", { { "version", versionStr }, { "build", Util::GetBuildLabel() } }, "Pyre Shaders {version} {build}");
 	// ### keeps the window ID stable across build suffixes, preserving docking state

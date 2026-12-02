@@ -22,6 +22,25 @@ project(
     LANGUAGES CXX
 )
 
+# Pyre Shaders' own release number (2026-12-02). project VERSION above stays upstream's Community Shaders base
+# number: it arrives by merge, and presets, the SKSE plugin version and the DLL's FileVersion key on it. Pyre's number
+# lives in the top-level VERSION file, which only the version tool writes; it becomes Plugin::PYRE_VERSION and the
+# DLL's ProductVersion.
+set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION"
+)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" PYRE_VERSION LIMIT_COUNT 1)
+string(STRIP "${PYRE_VERSION}" PYRE_VERSION)
+if(NOT PYRE_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+    message(FATAL_ERROR "VERSION must hold X.Y.Z, found '${PYRE_VERSION}'")
+endif()
+set(PYRE_VERSION_MAJOR "${CMAKE_MATCH_1}")
+set(PYRE_VERSION_MINOR "${CMAKE_MATCH_2}")
+set(PYRE_VERSION_PATCH "${CMAKE_MATCH_3}")
+message("Pyre Shaders ${PYRE_VERSION} (Community Shaders ${PROJECT_VERSION} base)")
+
 # default install path
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set_property(

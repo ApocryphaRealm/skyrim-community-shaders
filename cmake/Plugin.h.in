@@ -15,6 +15,21 @@ namespace Plugin
 		// clang-format on
 	};
 
+	/// Pyre Shaders' own release number (the top-level VERSION file). VERSION above stays the
+	/// Community Shaders base number that presets, the SKSE plugin version and FILEVERSION use.
+	inline constexpr REL::Version PYRE_VERSION
+	{
+		// clang-format off
+		@PYRE_VERSION_MAJOR@u,
+		@PYRE_VERSION_MINOR@u,
+		@PYRE_VERSION_PATCH@u,
+		// clang-format on
+	};
+
+	/// Both numbers, for what must change when either changes: the disk shader cache's Info.ini
+	/// PluginVersion and the settings file's Version, e.g. "2.0.1.0+pyre.1.0.0".
+	inline constexpr auto CACHE_VERSION = "@PROJECT_VERSION@.0+pyre.@PYRE_VERSION@"sv;
+
 	inline constexpr auto NAME = "@PROJECT_NAME@"sv;
 
 	/// Full git describe string, e.g. "v1.4.11", "v1.4.11-3-gabcdef1", "v1.4.11-3-gabcdef1-dirty".

@@ -165,12 +165,12 @@ float MenuHeaderRenderer::RenderNavButtons(bool docked, ImVec2 min, float size, 
 
 std::string MenuHeaderRenderer::GetTitleText()
 {
-	return std::format("Pyre Shaders {}", Util::GetFormattedVersion(Plugin::VERSION));
+	return std::format("Pyre Shaders {}", Util::GetFormattedVersion(Plugin::PYRE_VERSION));
 }
 
 std::string MenuHeaderRenderer::GetBuildTagText()
 {
-	const auto expectedTag = std::format("v{}", Util::GetFormattedVersion(Plugin::VERSION));
+	const auto expectedTag = std::format("pyre-v{}", Util::GetFormattedVersion(Plugin::PYRE_VERSION));
 	return Plugin::BUILD_DESCRIBE != expectedTag ? Util::GetBuildLabel() : std::string();
 }
 

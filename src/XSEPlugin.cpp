@@ -53,7 +53,8 @@ extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_s
 #endif
 	InitializeLog();
 	SKSE::Init(a_skse);
-	logger::info("Community Shaders {} | branch: {} | describe: {} | hash: {}{}",
+	logger::info("Pyre Shaders {} (Community Shaders {} base) | branch: {} | describe: {} | hash: {}{}",
+		Util::GetFormattedVersion(Plugin::PYRE_VERSION),
 		Util::GetFormattedVersion(Plugin::VERSION),
 		Plugin::BUILD_BRANCH.empty() ? "(detached)" : Plugin::BUILD_BRANCH,
 		Plugin::BUILD_DESCRIBE,

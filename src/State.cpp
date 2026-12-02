@@ -646,8 +646,8 @@ void State::Load(bool a_allowReload)
 		// After feature settings, so they cannot overwrite the Linear Lighting a pack's pipeline turns on.
 		PostProcessingMode::ApplyReloaded();
 
-		if (settings["Version"].is_string() && settings["Version"].get<std::string>() != Plugin::VERSION.string()) {
-			logger::info("Found older config for version {}; upgrading to {}", (std::string)settings["Version"], Plugin::VERSION.string());
+		if (settings["Version"].is_string() && settings["Version"].get<std::string>() != Plugin::CACHE_VERSION) {
+			logger::info("Found older config for version {}; upgrading to {}", (std::string)settings["Version"], Plugin::CACHE_VERSION);
 			Save();
 		} else if (defaultPackBootToggles) {
 			// Unsaved, the pack's boot toggles would fall back to the feature defaults next launch.
@@ -729,7 +729,7 @@ void State::SaveCoreToJson(json& settings)
 	settings["Disable at Boot"] = disabledFeaturesJson;
 	settings["Favorites"] = favoriteFeatures;
 
-	settings["Version"] = Plugin::VERSION.string();
+	settings["Version"] = std::string(Plugin::CACHE_VERSION);
 }
 
 namespace
