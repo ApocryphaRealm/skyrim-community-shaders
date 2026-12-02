@@ -686,8 +686,12 @@ void VolumetricFire::ScanFires()
 		if (cell)
 			lastCell = cell;
 	}
-	if (needSweep)
+	if (work.empty() && ++idleSweepFrames > 600)  // about every 5-10 s while nothing is queued; bases are cached, so cheap
+		needSweep = true;
+	if (needSweep) {
 		Sweep();
+		idleSweepFrames = 0;
+	}
 	if (scanCountdown == 0) {
 		CheckTracked();
 		scanCountdown = kScanInterval;
@@ -784,6 +788,7 @@ void VolumetricFire::DrawFires()
 			bool valid = false;
 			RE::NiPoint3 center{};
 			float top = 0.0f;
+			float radius = 0.0f;  // the largest bed shape's bound: the flames are no wider than what burns
 		} bed;
 		{
 			float w = 0.0f;
@@ -794,6 +799,7 @@ void VolumetricFire::DrawFires()
 				bed.center += wb.center * wb.radius;
 				w += wb.radius;
 				bed.top = bed.valid ? std::max(bed.top, wb.center.z) : wb.center.z;
+				bed.radius = std::max(bed.radius, wb.radius);
 				bed.valid = true;
 			}
 			if (w > 0.0f)
@@ -830,7 +836,9 @@ void VolumetricFire::DrawFires()
 		}
 		// a long footprint (a hearth, a pit) is cut into tiles along its length, each a fire of the footprint's width with its
 		// own point of the loop, so neighbours do not flicker in sync
-		const float radius = std::max(0.5f * (fp.tiles > 1 || kind.line ? fp.width : fp.length), 1.0f);
+		float radius = std::max(0.5f * (fp.tiles > 1 || kind.line ? fp.width : fp.length), 1.0f);
+		if (bed.valid && !kind.line && fp.tiles == 1)
+			radius = std::min(radius, std::max(bed.radius, 8.0f));  // big vanilla cards: sized by the wood, not their spheres
 		float scale = radius / std::max(kind.refFlameRadius, 1.0f) * settings.SizeScale;
 		int tiles = fp.tiles;
 		float lineYaw = 0.0f;
