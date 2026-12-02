@@ -159,7 +159,8 @@ struct VolumetricFire : Feature
 	uint32_t frameIndex = 0;
 	bool needSweep = true;
 	std::unordered_map<RE::FormID, uint8_t> noRootTries;  // loaded without its 3D yet (AE sends the event earlier): tried again
-	RE::TESObjectCELL* lastCell = nullptr;                  // compared only, never dereferenced: an interior <-> exterior change sweeps
+	RE::TESObjectCELL* lastCell = nullptr;
+	uint32_t idleSweepFrames = 0;  // a quiet re-sweep now and then: fires placed during play send no usable event on AE                  // compared only, never dereferenced: an interior <-> exterior change sweeps
 	double clockSeconds = 0.0;
 	int drawnLastFrame = 0;
 	bool kindsLoaded = false;
