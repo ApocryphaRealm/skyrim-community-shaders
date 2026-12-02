@@ -3,6 +3,8 @@
 #include "Buffer.h"
 #include "Feature.h"
 
+#include <unordered_set>
+
 /**
  * @brief Volumetric Fire: nearby fires drawn as ray-marched, animated 3D volumes instead of flat flame cards.
  *
@@ -48,8 +50,11 @@ struct VolumetricFire : Feature
 		bool Enabled = true;
 		float MaxDistance = 2500.0f;  // game units: fires beyond this keep their mesh flames
 		int Quality = 1;              // 0 low, 1 medium, 2 high: the march step
-		int MaxFires = 8;             // the nearest fires drawn
-		float Intensity = 1.0f;       // emission gain (all kinds)
+		int MaxFires = 16;            // the nearest fires drawn
+		float Intensity = 0.15f;      // emission gain (all kinds)
+		float Highlight = 1.5f;       // the brightest a pixel of fire gets (max channel, soft): keeps the core yellow, not white
+		float CoreKnee = -1.0f;       // compresses the brightest samples; -1 = the kind's own
+		float FlameSharpen = -1.0f;   // the flames' unsharp-mask amount; -1 = the kind's own
 		float SizeScale = 1.0f;       // the volume's size against the flame cards it replaces
 		bool HideFlameCards = true;   // hide the replaced flame cards while the volume draws
 		bool ShowBounds = false;      // debug: tint the volume's box
@@ -68,8 +73,6 @@ struct VolumetricFire : Feature
 		float3 resolution = { 64.0f, 64.0f, 128.0f };
 		float flamePeak = 1.0f, densityPeak = 1.0f;
 		float voxelCm = 1.0f;                            // the source voxel (cm): the look's per-cm values
-		std::vector<std::string> models;                 // model path substrings (lower case) that are this kind
-		std::vector<std::string> flameTextures;          // effect-shader source texture substrings = the flame cards
 		std::vector<float4> gradient;                    // t, linear rgb
 		float4 p[8]{};                                   // the look, packed as the shader's P0..P7
 	};
@@ -80,13 +83,15 @@ struct VolumetricFire : Feature
 		float4 BoxSize;       // xyz size (game units), w = yaw sin
 		float4 VolRes;        // xyz voxels, w = source cm per game unit (at this fire's scale)
 		float4 Screen;        // xy dynamic-resolution size, zw 1 / that
-		float4 P[8];
+		float4 P[9];        // P8: x highlight limit
 		float4 Grad[16];
 		float4 Misc;          // x gradient stops, y frame index (debug), z show bounds, w noise frame
 	};
 	STATIC_ASSERT_ALIGNAS_16(FireCB);
 
-	// a fire reference found near the camera
+	// a fire reference found near the camera: its flame cards (found from the cards themselves - effect-shader geometry with
+	// a known flame texture, or a palette-mapped scrolling card named as a flame - never from a list of meshes) and the
+	// mapping data read off them
 	struct Tracked
 	{
 		RE::ObjectRefHandle ref;
@@ -94,13 +99,31 @@ struct VolumetricFire : Feature
 		std::vector<RE::NiPointer<RE::NiAVObject>> cards;
 		uint32_t kind = 0;
 		float phase = 0.0f;                              // seconds: each fire starts at its own point of the loop
+		float speed = 1.0f;                              // from the cards' scroll controllers' frequency
+		float gain = 1.0f;                               // from the cards' emissive colour x scale
+		float3 tint = { 1.0f, 1.0f, 1.0f };              // the cards' emissive hue, lightly
+		bool tooSmall = false;                           // torch / candle sized: detected and logged, not drawn yet
 		bool hidden = false;
 		bool seen = false;
 	};
 
+	// the detection data (Data/Shaders/VolumetricFire/Detection.ini, optional): new fire meshes need no per-mod patch
+	struct Detection
+	{
+		std::vector<std::string> flameTextures = { "fireatlas", "gradflame" };  // source / palette texture substrings
+		std::vector<std::string> ignore = { "magic/", "actors/", "weapons/" };  // model substrings never treated as fire
+		std::vector<std::string> flameNames = { "flame", "fire" };              // shape / parent names for the scroller rule
+		bool scrollerRule = true;                        // a palette-mapped effect card with a float controller and a flame name
+		float minFlameHeight = 40.0f;                    // smaller fires (torches, candles) are logged, not drawn
+		float tileRatio = 1.8f;                          // a footprint this many times longer than wide is tiled
+		int maxTiles = 6;
+		std::vector<std::pair<std::string, float2>> overrides;  // texture substring -> (gain, speed)
+	} detection;
+
 	std::vector<Kind> kinds;
 	std::unordered_map<RE::FormID, Tracked> tracked;      // by reference FormID
-	std::unordered_map<RE::FormID, int> baseKind;         // base form -> kind index, -1 = not a fire
+	std::unordered_map<RE::FormID, bool> baseHasFlames;   // base form -> its 3D carries flame cards (found once per base)
+	std::unordered_set<RE::FormID> logged;                // references already written to the log
 	uint32_t scanCountdown = 0;
 	double clockSeconds = 0.0;
 	int drawnLastFrame = 0;
@@ -120,5 +143,6 @@ private:
 	void ScanFires();
 	void SetCardsHidden(Tracked& a_fire, bool a_hidden);
 	void UnhideAll();
-	int KindOfBase(RE::TESBoundObject* a_base);
+	void LoadDetection();
+	bool FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::string& a_found);
 };

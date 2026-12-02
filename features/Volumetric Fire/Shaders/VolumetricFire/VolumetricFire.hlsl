@@ -23,6 +23,7 @@ cbuffer FireCB : register(b0)
 	float4 P5;         // ScatterColour rgb, ShadowVox
 	float4 P6;         // StepVox, MaxSteps, DensityPeak, SmokeClear
 	float4 P7;         // Yellow, CoreKnee, YellowLo, YellowHi
+	float4 P8;         // x highlight limit (0 = none), yzw the cards' tint
 	float4 Grad[16];   // t, linear rgb
 	float4 Misc;       // x gradient stops, y frame, z show bounds, w noise frame
 };
@@ -158,7 +159,12 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		}
 		t += dt;
 	}
-	L *= P0.w;
+	L *= P0.w * P8.yzw;
+	// the brightest channel softly limited to the highlight, the others scaled with it: the hue survives the tone curve, so a
+	// dense core stays yellow and the tongues orange instead of all clipping to white
+	const float m = max(L.r, max(L.g, L.b));
+	if (P8.x > 0.0 && m > 1e-6)
+		L *= P8.x * (1.0 - exp(-m / P8.x)) / m;
 	if (Misc.z > 0.5)
 		L += float3(0.0, 0.04, 0.0);
 	return float4(L, T);

@@ -452,8 +452,8 @@ void Deferred::DeferredPasses()
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();
 
-	if (globals::features::volumetricFire.loaded)
-		globals::features::volumetricFire.DrawFires();
+	// called while unloaded too: switching the feature off must show the hidden flame cards again
+	globals::features::volumetricFire.DrawFires();
 
 	if (globals::features::effects11.loaded) {
 		globals::features::effects11.DrawVolumetricRays();
