@@ -4501,6 +4501,7 @@
     "feature.volumetric_fire.key_feature_1": "Baked fire simulations played as looping 3D volumes",
     "feature.volumetric_fire.key_feature_2": "Flame colour from temperature, self-shadowed smoke lit by the flames",
     "feature.volumetric_fire.key_feature_3": "Distant fires keep their mesh flames",
+    "feature.volumetric_fire.key_feature_4": "Not available in VR yet: the fires are drawn for one view",
     "feature.volumetric_fire.kind_frames": "%s: %d frames at %.0f fps",
     "feature.volumetric_fire.kinds_loaded": "Kinds loaded: %d",
     "feature.volumetric_fire.max_distance": "Max Distance",

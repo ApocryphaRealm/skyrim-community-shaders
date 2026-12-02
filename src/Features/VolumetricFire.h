@@ -27,7 +27,8 @@ struct VolumetricFire : Feature
 			T("feature.volumetric_fire.description", "Draws nearby fires as animated, ray-marched volumes of flame and smoke instead of flat flame cards."),
 			{ T("feature.volumetric_fire.key_feature_1", "Baked fire simulations played as looping 3D volumes"),
 				T("feature.volumetric_fire.key_feature_2", "Flame colour from temperature, self-shadowed smoke lit by the flames"),
-				T("feature.volumetric_fire.key_feature_3", "Distant fires keep their mesh flames") }
+				T("feature.volumetric_fire.key_feature_3", "Distant fires keep their mesh flames"),
+				T("feature.volumetric_fire.key_feature_4", "Not available in VR yet: the fires are drawn for one view") }
 		};
 	}
 
