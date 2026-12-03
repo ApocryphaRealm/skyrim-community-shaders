@@ -783,6 +783,9 @@ namespace
 		const char* source = "none";  // raw / dynamic / bound
 		bool rawPresent = false;    // rendererData->rawVertexData not null
 		bool skinned = false;
+		std::uint32_t stride = 0;    // the decode: vertex size (bytes) and precision
+		bool full = false;
+		std::uint32_t rejected = 0;  // decoded vertices outside the shape's own model bound (a wrong decode shows here)
 	};
 
 	void Grow(RE::NiPoint3& a_lo, RE::NiPoint3& a_hi, const RE::NiPoint3& a_p)
@@ -820,6 +823,8 @@ namespace
 			std::memcpy(&descBits, &desc, sizeof(descBits));  // the low nibble: the vertex size / 4
 			const std::uint32_t stride = static_cast<std::uint32_t>(descBits & 0xF) * 4;
 			const bool full = desc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC);
+			a_out.stride = stride;
+			a_out.full = full;
 			if (a_out.rawPresent && count && count < 65536 && stride >= (full ? 12u : 6u) && !a_out.skinned) {
 				pos.resize(static_cast<size_t>(count) * 3);
 				if (CopyPositions(geo.rendererData->rawVertexData, count, stride, full, pos.data()))
@@ -829,23 +834,37 @@ namespace
 			}
 		}
 		if (!pos.empty()) {
+			// every decoded vertex must lie inside the shape's own model bound (local space): a wrong decode is caught
+			// here instead of turning into a box the size of the world
+			const auto& mb = a_geom->GetModelData().modelBound;
+			const float limit = mb.radius > 0.0f ? mb.radius * 1.05f + 1.0f : FLT_MAX;
 			a_out.zs.reserve(pos.size() / 3);
+			RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
 			for (size_t i = 0; i + 2 < pos.size(); i += 3) {
-				const RE::NiPoint3 p = world * RE::NiPoint3{ pos[i], pos[i + 1], pos[i + 2] };
-				if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+				const RE::NiPoint3 local{ pos[i], pos[i + 1], pos[i + 2] };
+				if (!std::isfinite(local.x) || !std::isfinite(local.y) || !std::isfinite(local.z) || local.GetDistance(mb.center) > limit) {
+					a_out.rejected++;
 					continue;
-				Grow(a_out.lo, a_out.hi, p);
+				}
+				const RE::NiPoint3 p = world * local;
+				Grow(lo, hi, p);
 				a_out.zs.push_back(p.z);
 			}
-			if (!a_out.zs.empty())
+			const size_t total = pos.size() / 3;
+			if (!a_out.zs.empty() && a_out.rejected * 10 <= total) {  // at most 10 % outside: the decode is right
+				a_out.lo = lo;
+				a_out.hi = hi;
 				return true;
-			a_out.source = "none";
+			}
+			a_out.zs.clear();
+			a_out.source = "raw-bad";  // logged as such; the bound below is used
 		}
 		// the fallback: the shape's own world bound (a sphere, but per shape)
 		const auto& b = a_geom->worldBound;
 		if (b.radius <= 0.0f)
 			return false;
-		a_out.source = "bound";
+		if (std::string_view(a_out.source) != "raw-bad")
+			a_out.source = "bound";
 		Grow(a_out.lo, a_out.hi, b.center - RE::NiPoint3{ b.radius, b.radius, b.radius });
 		Grow(a_out.lo, a_out.hi, b.center + RE::NiPoint3{ b.radius, b.radius, b.radius });
 		a_out.zs.push_back(b.center.z);
@@ -867,7 +886,7 @@ namespace
 		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
 		std::vector<float> zs;
 		std::string shapes;  // name(source, vertices, raw yes/no)
-		int raw = 0, noRaw = 0, bound = 0, dynamic = 0, tooBig = 0;
+		int raw = 0, noRaw = 0, bound = 0, dynamic = 0, tooBig = 0, rawBad = 0;
 		std::uint32_t verts = 0;
 		bool any = false;
 		RE::NiPoint3 Centre() const { return (lo + hi) * 0.5f; }
@@ -913,12 +932,14 @@ namespace
 			a_out.verts += s.verts;
 			const std::string_view src = s.source;
 			(src == "raw" ? a_out.raw : src == "dynamic" ? a_out.dynamic : a_out.bound)++;
+			if (src == "raw-bad")
+				a_out.rawBad++;
 			if (!s.rawPresent)
 				a_out.noRaw++;
 			if (a_out.shapes.size() < 300) {
 				const auto& wb = a_geom->worldBound;
-				a_out.shapes += std::format("{}'{}' {} {}v raw {} box {:.0f}x{:.0f}x{:.0f} vs sphere r {:.0f}{}", a_out.shapes.empty() ? "" : ", ", a_geom->name.c_str(), s.source, s.verts,
-					s.rawPresent ? "yes" : "no", s.hi.x - s.lo.x, s.hi.y - s.lo.y, s.hi.z - s.lo.z, wb.radius, s.skinned ? " skinned" : "");
+				a_out.shapes += std::format("{}'{}' {} {}v (stride {}{}, {} outside bound) raw {} box {:.0f}x{:.0f}x{:.0f} vs sphere r {:.0f}{}", a_out.shapes.empty() ? "" : ", ", a_geom->name.c_str(), s.source, s.verts,
+					s.stride, s.full ? " full" : " half", s.rejected, s.rawPresent ? "yes" : "no", s.hi.x - s.lo.x, s.hi.y - s.lo.y, s.hi.z - s.lo.z, wb.radius, s.skinned ? " skinned" : "");
 			}
 			a_out.any = true;
 			return RE::BSVisit::BSVisitControl::kContinue;
@@ -986,6 +1007,27 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 	fuel.flameFoot = flo.z;
 	const RE::NiPoint3 flameBase{ 0.5f * (flo.x + fhi.x), 0.5f * (flo.y + fhi.y), flo.z };
 
+	if (fuel.tries == 1) {
+		// every shape of the fire's own 3D, as the probe sees it: name, kind, shader, CPU vertex copy, vertices, decode
+		std::string all;
+		RE::BSVisit::TraverseScenegraphGeometries(a_fire.root, [&](RE::BSGeometry* a_geom) {
+			if (!a_geom || all.size() > 1500)
+				return RE::BSVisit::BSVisitControl::kContinue;
+			auto prop = a_geom->GetGeometryRuntimeData().shaderProperty.get();
+			const bool effect = prop && netimmerse_cast<RE::BSEffectShaderProperty*>(prop);
+			const bool card = std::find(a_fire.cards.begin(), a_fire.cards.end(), a_geom) != a_fire.cards.end();
+			ShapeRead s;
+			ReadShape(a_geom, s);
+			const int tier = FuelTier(a_geom, detection);
+			all += std::format("{}'{}' {}{}{} {} {}v {} (stride {}{}, {} out) z {:.0f}..{:.0f}", all.empty() ? "" : " | ", a_geom->name.c_str(),
+				netimmerse_cast<RE::NiParticleSystem*>(a_geom) ? "particles" : a_geom->AsTriShape() ? "tri" : "geom", effect ? "/effect" : "/lit",
+				card ? "/CARD" : tier == 1 ? "/WOOD" : tier == 2 ? "/COAL" : "", s.rawPresent ? "raw" : "no-raw", s.verts, s.source, s.stride, s.full ? " full" : " half", s.rejected,
+				s.lo.z, s.hi.z);
+			return RE::BSVisit::BSVisitControl::kContinue;
+		});
+		logger::info("[VolumetricFire] shapes {:08X}: {}", a_id, all);
+	}
+
 	FuelScan chosen;
 	RE::FormID chosenRef = 0;
 	How how = How::kFoot;
@@ -1006,6 +1048,10 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 			auto consider = [&](RE::TESObjectREFR* a_other) {
 				if (!a_other || a_other == ref.get() || a_other->IsDisabled() || a_other->IsDeleted() || a_other->Is(RE::FormType::ActorCharacter))
 					return;
+				// our own distance test (the interior range walk handed back the whole cell on AE)
+				const auto op = a_other->GetPosition();
+				if ((op.x - flameBase.x) * (op.x - flameBase.x) + (op.y - flameBase.y) * (op.y - flameBase.y) > (reach + 64.0f) * (reach + 64.0f))
+					return;
 				auto otherRoot = a_other->Get3D();
 				auto otherBase = a_other->GetBaseObject();
 				if (!otherRoot || !otherBase)
@@ -1014,7 +1060,7 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 				auto known = baseFuel.find(otherBase->GetFormID());
 				if (known != baseFuel.end() && known->second == 0)
 					return;
-				if (walked >= 48)
+				if (walked >= 24)
 					return;
 				walked++;
 				FuelScan w, c;
@@ -1089,10 +1135,10 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 	if (again)
 		fuel.nextFrame = frameIndex + 120;
 
-	logger::info("[VolumetricFire] fuel {:08X} base {:08X} '{}': {}{}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), z {:.0f}..{:.0f}, top z {:.0f} (80th pct of {} heights); vertex source raw {} / dynamic {} / bound {} shape(s), rawVertexData null on {}{}; flame box {:.0f} x {:.0f}, foot z {:.0f}, top z {:.0f} (cards: {} vertex, {} bound); neighbours in range {}, walked {}; try {}{}{}{}",
+	logger::info("[VolumetricFire] fuel {:08X} base {:08X} '{}': {}{}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), z {:.0f}..{:.0f}, top z {:.0f} (80th pct of {} heights); vertex source raw {} / dynamic {} / bound {} shape(s) ({} raw decode rejected), rawVertexData null on {}{}; flame box {:.0f} x {:.0f}, foot z {:.0f}, top z {:.0f} (cards: {} vertex, {} bound); neighbours in range {}, walked {}; try {}{}{}{}",
 		a_id, base->GetFormID(), base->GetName(), HowName(how), chosen.any ? std::format(" from {:08X}", chosenRef) : std::string{},
 		fuel.hi.x - fuel.lo.x, fuel.hi.y - fuel.lo.y, 0.5f * (fuel.lo.x + fuel.hi.x), 0.5f * (fuel.lo.y + fuel.hi.y), fuel.lo.z, fuel.hi.z, fuel.topZ, chosen.zs.size(),
-		chosen.raw, chosen.dynamic, chosen.bound, chosen.noRaw, chosen.tooBig ? std::format(", {} too big", chosen.tooBig) : std::string{},
+		chosen.raw, chosen.dynamic, chosen.bound, chosen.rawBad, chosen.noRaw, chosen.tooBig ? std::format(", {} too big", chosen.tooBig) : std::string{},
 		fhi.x - flo.x, fhi.y - flo.y, flo.z, fhi.z, cardsRaw, cardsBound, inRange, walked, fuel.tries, again ? " (again later)" : "",
 		chosen.shapes.empty() ? "" : "; shapes: ", chosen.shapes);
 }
@@ -1157,6 +1203,8 @@ std::vector<VolumetricFire::ProbeBox> VolumetricFire::BuildProbeGroups(const RE:
 			logger::info("[VolumetricFire] {}", line);
 		if (!detection.fuelBoxes || centre.GetDistance(a_eye) > settings.MaxDistance)
 			continue;
+		if (ex > 1500.0f || ey > 1500.0f || hi.z - lo.z > 1500.0f)
+			continue;  // no fire is this big: a bad read (logged above, once), not a box to draw across the room
 		const float3 fuelColour = how <= How::kNeighbourWood ? float3{ 0.1f, 1.0f, 0.1f } : how <= How::kNeighbourCoal ? float3{ 1.0f, 0.45f, 0.0f } : float3{ 1.0f, 0.1f, 0.1f };
 		if (how != How::kFoot)
 			boxes.push_back({ lo, { hi.x, hi.y, std::max(hi.z, lo.z + 1.0f) }, fuelColour });  // the fuel
