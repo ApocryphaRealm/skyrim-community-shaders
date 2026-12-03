@@ -55,7 +55,8 @@ struct VolumetricFire : Feature
 		float MaxDistance = 2500.0f;    // game units: fires beyond this keep their mesh flames
 		int Quality = 1;                // 0 low, 1 medium, 2 high: the march step
 		int MaxFires = 16;              // the nearest fires drawn
-		float Intensity = 0.15f;        // emission gain (all kinds)
+		float Intensity = 0.19f;        // emission gain (all kinds): the fire's light about vanilla's at the same view
+		float CoreBoost = 0.5f;         // extra emission in the hottest, lowest part of the flames (the hot core); 0 = none
 		float Highlight = 1.5f;         // the brightest a pixel of fire gets (max channel, soft): keeps the core yellow, not white
 		float SizeScale = 0.8f;         // the volume's size against the flame cards it replaces
 		int MaxSmallFires = 32;         // torches / sconces: a separate, cheaper budget
@@ -141,7 +142,9 @@ struct VolumetricFire : Feature
 			float topZ = 0.0f;                        // the fuel's top surface: 80th percentile of its vertex z
 			float flameTop = 0.0f, flameFoot = 0.0f;  // the flame cards' highest and lowest point (world z)
 			RE::NiPoint3 flameLo{}, flameHi{};        // the flame cards' world box
+			uint8_t flameSamples = 0;                 // particle flames: samples of their height taken after the probe (kept: the max)
 		} fuel;
+		bool grouped = false;  // drawn as part of a fuel group this frame (not by the per-fire path)
 	};
 
 	// the detection data (Data/Shaders/VolumetricFire/Detection.ini, optional): new fire meshes need no per-mod patch
@@ -165,10 +168,12 @@ struct VolumetricFire : Feature
 		std::vector<std::string> fuelNames = { "log", "wood", "firewood", "branch", "deadwood", "book" };  // wood tier (shape names)
 		std::vector<std::string> coalNames = { "coal", "ember", "ash" };                                 // coal tier (shape names)
 		std::vector<std::string> fuelExclude = { "rock", "stone", "collision", "flame", "smoke", "glow", "warp", "flash", "splash" };
-		bool fuelProbe = true;     // log each fire's fuel and each group's volume
-		bool fuelBoxes = true;     // draw the probe's outline boxes (fuel: green / orange, volume: cyan)
-		float heightCap = 2.5f;    // the volume no taller than this x the fuel footprint's width
+		bool fuelProbe = true;          // log each fire's fuel shapes in detail (the fuel and group lines are always logged)
+		bool fuelBoxes = false;         // draw outline boxes (fuel: green / orange, volume: cyan) - a debug view
+		float heightCap = 2.5f;         // the volume no taller than this x the fuel footprint's width
 		float neighbourReach = 160.0f;  // game units searched around the fire for a neighbour's fuel
+		float mergeGap = 16.0f;         // fires whose fuel footprints overlap or lie this close (XY) ...
+		float mergeTop = 48.0f;         // ... with fuel tops this close (z) are one fire: one volume
 	} detection;
 
 	std::vector<Kind> kinds;
@@ -228,5 +233,17 @@ private:
 		RE::NiPoint3 lo, hi;
 		float3 colour;
 	};
-	std::vector<ProbeBox> BuildProbeGroups(const RE::NiPoint3& a_eye);
+	// fires on the same fuel (footprints overlapping or within mergeGap, tops within mergeTop, transitively): one volume
+	struct Group
+	{
+		std::vector<std::pair<RE::FormID, Tracked*>> members;  // sorted by FormID
+		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };  // the fuel footprint (world)
+		float top = -FLT_MAX;       // the volume's bottom: the fuel's top surface
+		float flameTop = -FLT_MAX;  // the tallest original flame's top (measured once per fire)
+		float height = 1.0f;        // the visible flames' height (capped)
+		Tracked::Fuel::How how = Tracked::Fuel::How::kFoot;
+	};
+	std::vector<Group> BuildGroups(const RE::NiPoint3& a_eye, std::vector<ProbeBox>& a_boxes);
+	std::unordered_map<std::string, uint32_t> groupLineCount;  // group lines logged per group key (a volume that keeps changing logs again, capped)
+	size_t groupsLastFrame = 0;
 };

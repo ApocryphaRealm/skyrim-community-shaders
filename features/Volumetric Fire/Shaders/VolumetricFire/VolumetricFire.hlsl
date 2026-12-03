@@ -16,7 +16,7 @@ cbuffer FireCB : register(b0)
 	float4 VolRes;     // xyz voxels, w = source cm per game unit
 	float4 Screen;     // xy dynamic-resolution size, zw its inverse
 	float4 P0;         // FlameGain, Emission, ShapePow, Intensity
-	float4 P1;         // FlamePeak, -, RemapRamp, GradEnd
+	float4 P1;         // FlamePeak, CoreBoost (the hot core), RemapRamp, GradEnd
 	float4 P2;         // SharpFlames, SharpTemp, SharpSmoke, SharpMip
 	float4 P3;         // SmokeAbsorb, SmokeAlbedo, SmokeAmbient, FlameAbsorb
 	float4 P4;         // ScatterGain, ScatterMip, ShadowDensity, ShadowSteps
@@ -171,6 +171,8 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 		const float coolFade = lerp(1.0, 0.2, cool * smoothstep(0.22, 0.45, uvw.z));
 		float3 ef = col * pow(fl, P0.z) * P0.y * topFade * coolFade;
 		ef *= rcp(1.0 + P7.y * max(ef.r, max(ef.g, ef.b)));
+		// the hot core: the hottest flame in the lower part of the box (where the fire sits on its fuel) glows brighter
+		ef *= 1.0 + P1.y * smoothstep(0.35, 0.75, u) * (1.0 - smoothstep(0.12, 0.45, uvw.z));
 
 		// smoke: absorbs; lit by the flames' light scattered over a radius (shadowed toward the flames below) and a little ambient
 		const float d = Sharpen(Smoke(s0), Smoke(s1), P2.z) * rcp(1.0 + P6.w * fl) * P9.y * topFade;

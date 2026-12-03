@@ -20,6 +20,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Quality,
 	MaxFires,
 	Intensity,
+	CoreBoost,
 	Highlight,
 	SizeScale,
 	IndoorSmoke,
@@ -111,6 +112,9 @@ void VolumetricFire::DrawSettings()
 	ImGui::SliderInt(T(TKEY("max_small_fires"), "Max Torches"), &settings.MaxSmallFires, 0, 64);
 	ImGui::SliderFloat(T(TKEY("small_distance"), "Torch Distance"), &settings.SmallDistance, 200.0f, 4000.0f, "%.0f units");
 	ImGui::SliderFloat(T(TKEY("intensity"), "Intensity"), &settings.Intensity, 0.0f, 2.0f, "%.3f");
+	ImGui::SliderFloat(T(TKEY("core_boost"), "Hot Core"), &settings.CoreBoost, 0.0f, 3.0f, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("core_boost_tip"), "Extra brightness in the hottest, lowest part of the flames. 0 = none."));
 	ImGui::SliderFloat(T(TKEY("highlight"), "Highlight Limit"), &settings.Highlight, 0.0f, 8.0f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("highlight_tip"), "The brightest the fire gets; lower keeps the flame cores yellow instead of white. 0 = no limit."));
@@ -128,6 +132,7 @@ void VolumetricFire::DrawDebugSection()
 	for (auto& k : kinds)
 		ImGui::BulletText(T(TKEY("kind_frames"), "%s: %d frames at %.0f fps"), k.name.c_str(), static_cast<int>(k.frames.size()), k.fps);
 	ImGui::Text(T(TKEY("fires_tracked"), "Fires tracked: %d, drawn last frame: %d"), static_cast<int>(tracked.size()), drawnLastFrame);
+	ImGui::Text(T(TKEY("groups"), "Fuel groups last frame: %d"), static_cast<int>(groupsLastFrame));
 }
 
 void VolumetricFire::SetupResources()
@@ -402,6 +407,8 @@ void VolumetricFire::LoadDetection()
 	detection.fuelBoxes = ini.GetBoolValue("Fuel", "DebugBoxes", detection.fuelBoxes);
 	detection.heightCap = static_cast<float>(ini.GetDoubleValue("Fuel", "HeightCap", detection.heightCap));
 	detection.neighbourReach = static_cast<float>(ini.GetDoubleValue("Fuel", "NeighbourReach", detection.neighbourReach));
+	detection.mergeGap = static_cast<float>(ini.GetDoubleValue("Fuel", "MergeGap", detection.mergeGap));
+	detection.mergeTop = static_cast<float>(ini.GetDoubleValue("Fuel", "MergeTop", detection.mergeTop));
 	CSimpleIniA::TNamesDepend keys;
 	if (ini.GetAllKeys("Overrides", keys)) {
 		for (auto& k : keys) {
@@ -416,8 +423,8 @@ void VolumetricFire::LoadDetection()
 	}
 	logger::info("[VolumetricFire] Detection.ini: {} flame texture patterns, {} ignore patterns, {} overrides, scroller rule {}",
 		detection.flameTextures.size(), detection.ignore.size(), detection.overrides.size(), detection.scrollerRule);
-	logger::info("[VolumetricFire] fuel probe {}, debug boxes {}, height cap {:.2f}, reach {:.0f}; wood names [{}], coal names [{}]",
-		detection.fuelProbe, detection.fuelBoxes, detection.heightCap, detection.neighbourReach,
+	logger::info("[VolumetricFire] fuel probe {}, debug boxes {}, height cap {:.2f}, reach {:.0f}, merge gap {:.0f} top {:.0f}; wood names [{}], coal names [{}]",
+		detection.fuelProbe, detection.fuelBoxes, detection.heightCap, detection.neighbourReach, detection.mergeGap, detection.mergeTop,
 		JoinList(detection.fuelNames), JoinList(detection.coalNames));
 }
 
@@ -532,6 +539,7 @@ void VolumetricFire::GameReset()
 	logged.clear();
 	drawLogged.clear();
 	groupLogged.clear();
+	groupLineCount.clear();
 	scanCountdown = 0;
 	work.clear();
 	retry.clear();
@@ -745,7 +753,8 @@ void VolumetricFire::ScanFires()
 // The fuel probe (design: 4. plans\volumetric-fire-mesh-anchored-design.md, build step 1): log-only. For each fire, the
 // wood / coal it burns on - in its own 3D first, then in a neighbour's, then coal, then the flame's foot - read from the
 // loaded geometry (the CPU vertex copy where the game keeps one, the shapes' bounds otherwise), fires on the same fuel
-// grouped, and the volume the 2026-12-02 decisions call for computed and outlined. Nothing here changes the drawing.
+// grouped, and the volume the 2026-12-02 decisions call for computed (outlined when [Fuel] DebugBoxes is on). Build step 2:
+// every fire with fuel is drawn as part of its group (BuildGroups, DrawFires); fires with no fuel keep the per-fire path.
 
 namespace
 {
@@ -1040,7 +1049,7 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 	fuel.flameFoot = flo.z;
 	const RE::NiPoint3 flameBase{ 0.5f * (flo.x + fhi.x), 0.5f * (flo.y + fhi.y), flo.z };
 
-	if (fuel.tries == 1) {
+	if (fuel.tries == 1 && detection.fuelProbe) {
 		// every shape of the fire's own 3D, as the probe sees it: name, kind, shader, CPU vertex copy, vertices, decode
 		std::string all;
 		RE::BSVisit::TraverseScenegraphGeometries(a_fire.root, [&](RE::BSGeometry* a_geom) {
@@ -1176,74 +1185,152 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 		chosen.shapes.empty() ? "" : "; shapes: ", chosen.shapes);
 }
 
+namespace
+{
+	constexpr uint8_t kFlameSamples = 8;           // particle flames: height samples after the probe, 15 frames apart (~2 s)
+	constexpr uint32_t kFlameSampleInterval = 15;  // frames between two samples
+}
+
+// each fire's fuel, found once (a few walks per frame); a particle-flame fire's height is then sampled for about two seconds
+// (its particles may not have flown yet at the probe) and the highest kept - after that nothing about the fire is measured
+// again, so its volume cannot move from frame to frame
 void VolumetricFire::ProbeAll(const RE::NiPoint3& a_eye)
 {
-	if (!detection.fuelProbe)
-		return;
 	int probes = 0;
 	for (auto& [id, fire] : tracked) {
-		if (fire.fuel.done || static_cast<int32_t>(frameIndex - fire.fuel.nextFrame) < 0)
+		auto& fuel = fire.fuel;
+		if (static_cast<int32_t>(frameIndex - fuel.nextFrame) < 0)
 			continue;
+		if (fuel.done) {
+			if (!fire.particleCards || fuel.flameSamples >= kFlameSamples || fire.tooSmall)
+				continue;
+			if (!Alive(fire)) {
+				fuel.flameSamples = kFlameSamples;  // gone: whatever was measured stands (the fire is re-classified anyway)
+				continue;
+			}
+			float top = -FLT_MAX;
+			for (auto* card : fire.cards) {
+				if (!card)
+					continue;
+				const auto& b = card->worldBound;
+				if (b.radius > 0.0f)
+					top = std::max(top, b.center.z + b.radius);
+			}
+			const float before = fuel.flameTop;
+			if (top > -FLT_MAX)
+				fuel.flameTop = std::max(fuel.flameTop, top);
+			fuel.flameSamples++;
+			fuel.nextFrame = frameIndex + kFlameSampleInterval;
+			if (fuel.flameSamples >= kFlameSamples || fuel.flameTop > before + 1.0f)
+				logger::debug("[VolumetricFire] flame sample {:08X} {}/{}: particle top z {:.0f}, kept {:.0f}", id, fuel.flameSamples, kFlameSamples, top, fuel.flameTop);
+			continue;
+		}
 		auto ref = fire.ref.get();
 		if (!ref || ref->GetPosition().GetDistance(a_eye) > settings.MaxDistance + 2000.0f)
 			continue;
 		ProbeFuel(id, fire);
+		if (fuel.done && fire.particleCards)
+			fuel.nextFrame = frameIndex + kFlameSampleInterval;
 		if (++probes >= 4)  // a few walks per frame
 			break;
 	}
 }
 
-// fires on the same fuel are one group: one volume, footprint from the fuel, height from the tallest flame (capped)
-std::vector<VolumetricFire::ProbeBox> VolumetricFire::BuildProbeGroups(const RE::NiPoint3& a_eye)
+// fires on the same fuel are one group, one volume: their fuel footprints overlap or lie within mergeGap (XY) and their tops
+// within mergeTop (z), joined transitively - Embers XD and JK's place many fire references along one hearth, each with its
+// own log mesh, so grouping by the fuel's reference split one hearth into eleven. The footprint is the fuel's, the bottom
+// its top surface, the height the tallest original flame's (measured once per fire), capped at heightCap x the footprint's
+// short side. Fires with no fuel (flame foot) and torches are not grouped: they keep the per-fire path
+std::vector<VolumetricFire::Group> VolumetricFire::BuildGroups(const RE::NiPoint3& a_eye, std::vector<ProbeBox>& a_boxes)
 {
 	using How = Tracked::Fuel::How;
-	std::vector<ProbeBox> boxes;
-	if (!detection.fuelProbe)
-		return boxes;
-	std::map<std::uint64_t, std::vector<std::pair<RE::FormID, const Tracked*>>> groups;
+	std::vector<Group> groups;
+	std::vector<std::pair<RE::FormID, Tracked*>> fuelled;
+	const float reach = std::max(settings.MaxDistance, settings.SmallDistance) + 2000.0f;
 	for (auto& [id, fire] : tracked) {
+		fire.grouped = false;
 		const auto how = fire.fuel.how;
-		if (how == How::kNone || how == How::kSmall || !Alive(fire))
+		if (how == How::kNone || how == How::kSmall || how == How::kFoot || !fire.fuel.done || fire.kind >= kinds.size() || !Alive(fire))
 			continue;
-		const std::uint64_t key = fire.fuel.fuelRef ? fire.fuel.fuelRef : ((1ull << 32) | id);
-		groups[key].emplace_back(id, &fire);
+		if (fire.particleCards && fire.fuel.flameSamples < kFlameSamples)
+			continue;  // its height is still being sampled: its cards stay until then
+		auto ref = fire.ref.get();
+		if (!ref || ref->GetPosition().GetDistance(a_eye) > reach)
+			continue;
+		fuelled.emplace_back(id, &fire);
 	}
-	for (auto& [key, members] : groups) {
-		std::sort(members.begin(), members.end());
-		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
-		float top = -FLT_MAX, flameTop = -FLT_MAX;
-		How how = How::kFoot;
-		std::string ids;
-		for (auto& [id, f] : members) {
-			Grow(lo, hi, f->fuel.lo);
-			Grow(lo, hi, f->fuel.hi);
-			top = std::max(top, f->fuel.topZ);
-			flameTop = std::max(flameTop, f->fuel.flameTop);
-			how = std::min(how, f->fuel.how);  // the best tier any member found
-			ids += std::format("{}{:08X} ({})", ids.empty() ? "" : ", ", id, HowName(f->fuel.how));
+	// a fixed order (FormID), so the groups and their members come out the same every frame
+	std::sort(fuelled.begin(), fuelled.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	const size_t n = fuelled.size();
+	std::vector<size_t> parent(n);
+	for (size_t i = 0; i < n; i++)
+		parent[i] = i;
+	auto findRoot = [&](size_t a_i) {
+		while (parent[a_i] != a_i) {
+			parent[a_i] = parent[parent[a_i]];
+			a_i = parent[a_i];
 		}
-		const float ex = std::max(hi.x - lo.x, 1.0f), ey = std::max(hi.y - lo.y, 1.0f);
-		const float width = std::min(ex, ey);
-		const float flameHeight = std::max(flameTop - top, 1.0f);
-		const float cap = detection.heightCap * width;
-		const float height = std::max(std::min(flameHeight, cap), 1.0f);
-		const RE::NiPoint3 centre{ 0.5f * (lo.x + hi.x), 0.5f * (lo.y + hi.y), top };
-		const std::string line = std::format("group {}: {} fire(s) [{}]; fuel {}{}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), top z {:.0f}; flame top z {:.0f}, flame height {:.0f}, cap {:.0f} ({:.1f} x width {:.0f}); volume {:.0f} x {:.0f} x {:.0f}, bottom z {:.0f}{}",
-			key >> 32 ? std::format("{:08X}*", static_cast<RE::FormID>(key)) : std::format("{:08X}", static_cast<RE::FormID>(key)), members.size(), ids, HowName(how),
-			key >> 32 ? std::string{} : std::format(" in {:08X}", static_cast<RE::FormID>(key)), ex, ey, centre.x, centre.y, top, flameTop, flameHeight, cap, detection.heightCap, width,
-			ex, ey, height, top, flameHeight > cap ? " (capped)" : "");
-		if (groupLogged.insert(line).second)
-			logger::info("[VolumetricFire] {}", line);
-		if (!detection.fuelBoxes || centre.GetDistance(a_eye) > settings.MaxDistance)
-			continue;
-		if (ex > 1500.0f || ey > 1500.0f || hi.z - lo.z > 1500.0f)
-			continue;  // no fire is this big: a bad read (logged above, once), not a box to draw across the room
-		const float3 fuelColour = how <= How::kNeighbourWood ? float3{ 0.1f, 1.0f, 0.1f } : how <= How::kNeighbourCoal ? float3{ 1.0f, 0.45f, 0.0f } : float3{ 1.0f, 0.1f, 0.1f };
-		if (how != How::kFoot)
-			boxes.push_back({ lo, { hi.x, hi.y, std::max(hi.z, lo.z + 1.0f) }, fuelColour });  // the fuel
-		boxes.push_back({ { lo.x, lo.y, top }, { hi.x, hi.y, top + height }, how == How::kFoot ? fuelColour : float3{ 0.1f, 0.8f, 1.0f } });  // the volume
+		return a_i;
+	};
+	const float gap = std::max(detection.mergeGap, 0.0f);
+	for (size_t i = 0; i < n; i++) {
+		const auto& a = fuelled[i].second->fuel;
+		for (size_t j = i + 1; j < n; j++) {
+			const auto& b = fuelled[j].second->fuel;
+			if (std::abs(a.topZ - b.topZ) > detection.mergeTop)
+				continue;
+			if (a.lo.x > b.hi.x + gap || b.lo.x > a.hi.x + gap || a.lo.y > b.hi.y + gap || b.lo.y > a.hi.y + gap)
+				continue;
+			const size_t ra = findRoot(i), rb = findRoot(j);
+			if (ra != rb)
+				parent[std::max(ra, rb)] = std::min(ra, rb);  // the lowest FormID's root: stable
+		}
 	}
-	return boxes;
+	std::map<size_t, size_t> slot;  // root -> group index, in FormID order
+	for (size_t i = 0; i < n; i++) {
+		const size_t r = findRoot(i);
+		auto [it, added] = slot.emplace(r, groups.size());
+		if (added)
+			groups.emplace_back();
+		auto& g = groups[it->second];
+		auto* f = fuelled[i].second;
+		g.members.push_back(fuelled[i]);
+		Grow(g.lo, g.hi, f->fuel.lo);
+		Grow(g.lo, g.hi, f->fuel.hi);
+		g.top = std::max(g.top, f->fuel.topZ);
+		g.flameTop = std::max(g.flameTop, f->fuel.flameTop);
+		g.how = std::min(g.how, f->fuel.how);  // the best tier any member found
+		f->grouped = true;
+	}
+	for (auto& g : groups) {
+		const float ex = std::max(g.hi.x - g.lo.x, 1.0f), ey = std::max(g.hi.y - g.lo.y, 1.0f);
+		const float width = std::min(ex, ey);
+		const float flameHeight = g.flameTop - g.top;
+		const float cap = detection.heightCap * width;
+		g.height = std::max(std::min(flameHeight, cap), std::max(detection.minFlameHeight, 1.0f));
+		std::string ids;
+		for (auto& [id, f] : g.members)
+			ids += std::format("{}{:08X} ({})", ids.empty() ? "" : ", ", id, HowName(f->fuel.how));
+		const std::string key = std::format("{:08X}", g.members.front().first);
+		const std::string line = std::format("group {}: {} fire(s) [{}]; fuel {}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), top z {:.0f}; flame top z {:.0f}, flame height {:.0f}, cap {:.0f} ({:.1f} x width {:.0f}); volume {:.0f} x {:.0f} x {:.0f}, bottom z {:.0f}{}{}",
+			key, g.members.size(), ids, HowName(g.how), ex, ey, 0.5f * (g.lo.x + g.hi.x), 0.5f * (g.lo.y + g.hi.y), g.top, g.flameTop, flameHeight, cap, detection.heightCap, width,
+			ex, ey, g.height, g.top, flameHeight > cap ? " (capped)" : "", flameHeight < g.height ? " (raised to the minimum)" : "");
+		// one line per distinct volume: a group whose volume keeps changing logs again (up to 20 times) - the jump check
+		if (auto& count = groupLineCount[key]; count < 20 && groupLogged.insert(line).second) {
+			logger::info("[VolumetricFire] {}{}", line, count ? std::format(" (change {} for this group)", count) : std::string{});
+			count++;
+		}
+		if (!detection.fuelBoxes)
+			continue;
+		const RE::NiPoint3 centre{ 0.5f * (g.lo.x + g.hi.x), 0.5f * (g.lo.y + g.hi.y), g.top };
+		if (centre.GetDistance(a_eye) > settings.MaxDistance || ex > 1500.0f || ey > 1500.0f || g.hi.z - g.lo.z > 1500.0f)
+			continue;  // no fire is this big: a bad read (logged above), not a box to draw across the room
+		const float3 fuelColour = g.how <= How::kNeighbourWood ? float3{ 0.1f, 1.0f, 0.1f } : float3{ 1.0f, 0.45f, 0.0f };
+		a_boxes.push_back({ g.lo, { g.hi.x, g.hi.y, std::max(g.hi.z, g.lo.z + 1.0f) }, fuelColour });       // the fuel
+		a_boxes.push_back({ { g.lo.x, g.lo.y, g.top }, { g.hi.x, g.hi.y, g.top + g.height }, float3{ 0.1f, 0.8f, 1.0f } });  // the volume's flames
+	}
+	groupsLastFrame = groups.size();
+	return groups;
 }
 
 void VolumetricFire::DrawFires()
@@ -1288,16 +1375,14 @@ void VolumetricFire::DrawFires()
 	const float4 eye4 = fb.GetCameraPosAdjust();
 	const RE::NiPoint3 eye{ eye4.x, eye4.y, eye4.z };
 
-	// the fuel probe (log + outline boxes only)
+	// each fire's fuel (found once per fire), and the fires on the same fuel grouped: one volume per group
+	ProbeAll(eye);
 	std::vector<ProbeBox> probeBoxes;
-	if (detection.fuelProbe) {
-		ProbeAll(eye);
-		probeBoxes = BuildProbeGroups(eye);
-	}
+	const auto groups = BuildGroups(eye, probeBoxes);
 
 	struct Draw
 	{
-		Tracked* fire;
+		Tracked* fire;  // the per-fire path's fire (a group's: its first member)
 		float distance;
 		RE::NiPoint3 bottom;  // world
 		float3 size;
@@ -1307,11 +1392,29 @@ void VolumetricFire::DrawFires()
 		bool isSmall = false;  // a torch: its own budget, not merged with neighbours
 		bool fadeLo = false;   // a line's end piece: fade toward its y = 0 / y = 1 end
 		bool fadeHi = false;
+		uint32_t kind = 0;     // what is drawn: the kind and the look read off the cards (a group: its members' average)
+		float speed = 1.0f;
+		float fireGain = 1.0f;
+		float3 tint = { 1.0f, 1.0f, 1.0f };
+	};
+	auto lookOf = [](Draw& d, const Tracked& f) {
+		d.kind = f.kind;
+		d.speed = f.speed;
+		d.fireGain = f.gain;
+		d.tint = f.tint;
 	};
 	std::vector<Draw> draws;
 	for (auto& [id, fire] : tracked) {
 		auto ref = fire.ref.get();
 		if (!ref || !fire.root || ref->Get3D() != fire.root || fire.kind >= kinds.size()) {
+			SetCardsHidden(fire, false);
+			continue;
+		}
+		if (fire.grouped)
+			continue;  // drawn with its fuel group below
+		// the per-fire path is only for torches and fires with no fuel; a fire whose fuel is not found yet (or whose particle
+		// flames are still being sampled) keeps its own flames until its group is ready - it never draws twice in two places
+		if (!fire.tooSmall && !(fire.fuel.done && fire.fuel.how == Tracked::Fuel::How::kFoot)) {
 			SetCardsHidden(fire, false);
 			continue;
 		}
@@ -1365,6 +1468,7 @@ void VolumetricFire::DrawFires()
 			const float scale = flameHeight / std::max(kind.refFlameHeight, 1.0f) * settings.SizeScale / 0.8f;
 			Draw d;
 			d.fire = &fire;
+			lookOf(d, fire);
 			d.distance = cardCenter.GetDistance(eye);
 			d.size = { kind.sizeUnits.x * scale, kind.sizeUnits.y * scale, kind.sizeUnits.z * scale };
 			d.bottom = { cardCenter.x, cardCenter.y, cardCenter.z - kind.anchorDrop * flameHeight + kind.originUnits.z * scale };
@@ -1414,6 +1518,7 @@ void VolumetricFire::DrawFires()
 			const float tileScale = scale * (0.8f + 0.25f * static_cast<float>(h % 1000u) / 1000.0f);
 			Draw d;
 			d.fire = &fire;
+			lookOf(d, fire);
 			d.distance = c.GetDistance(eye);
 			d.size = { kind.sizeUnits.x * tileScale, kind.sizeUnits.y * tileScale, kind.sizeUnits.z * tileScale };
 			d.bottom = { c.x + kind.originUnits.x * tileScale, c.y + kind.originUnits.y * tileScale, c.z - kind.anchorDrop * radius + kind.originUnits.z * tileScale };
@@ -1479,20 +1584,130 @@ void VolumetricFire::DrawFires()
 		else
 			survivors.push_back(d);
 	}
-	std::sort(survivors.begin(), survivors.end(), [](const Draw& a, const Draw& b) { return a.distance < b.distance; });
-	std::vector<Draw> kept;
-	int smallKept = 0, largeKept = 0;
-	for (auto& d : survivors) {
-		if (d.isSmall ? smallKept < settings.MaxSmallFires : largeKept < settings.MaxFires) {
-			kept.push_back(d);
-			(d.isSmall ? smallKept : largeKept)++;
+	// what competes for the fire limits: each per-fire draw on its own, each fuel group as a whole (all its pieces, all its
+	// fires' flames hidden or shown together)
+	struct Unit
+	{
+		float distance = 0.0f;
+		bool isSmall = false;
+		std::vector<Draw> draws;
+		std::vector<Tracked*> fires;
+	};
+	std::vector<Unit> units;
+	units.reserve(survivors.size() + groups.size());
+	for (auto& d : survivors)
+		units.push_back({ d.distance, d.isSmall, { d }, { d.fire } });
+	for (auto& g : groups) {
+		Unit u;
+		for (auto& m : g.members)
+			u.fires.push_back(m.second);
+		const RE::NiPoint3 centre{ 0.5f * (g.lo.x + g.hi.x), 0.5f * (g.lo.y + g.hi.y), g.top };
+		u.distance = centre.GetDistance(eye);
+		const float ex = std::max(g.hi.x - g.lo.x, 1.0f), ey = std::max(g.hi.y - g.lo.y, 1.0f);
+		if (u.distance > settings.MaxDistance || ex > 1500.0f || ey > 1500.0f) {
+			for (auto* f : u.fires)
+				SetCardsHidden(*f, false);
+			continue;
+		}
+		const bool alongX = ex >= ey;
+		const float length = std::max(ex, ey), width = std::min(ex, ey);
+		// a footprint much longer than wide (a hearth, a long pit) burns the line kind laid along the fuel; the others the
+		// round kind stretched to the fuel's footprint. Falls back to whichever large kind is installed
+		const bool wantLine = length > detection.tileRatio * width;
+		uint32_t kindIndex = UINT32_MAX;
+		for (uint32_t k = 0; k < kinds.size(); k++) {
+			if (!kinds[k].isSmall && kinds[k].line == wantLine) {
+				kindIndex = k;
+				break;
+			}
+		}
+		for (uint32_t k = 0; k < kinds.size() && kindIndex == UINT32_MAX; k++) {
+			if (!kinds[k].isSmall)
+				kindIndex = k;
+		}
+		if (kindIndex == UINT32_MAX) {
+			for (auto* f : u.fires)
+				SetCardsHidden(*f, false);
+			continue;
+		}
+		const auto& kind = kinds[kindIndex];
+		// the look: the members' average (one fire, one look)
+		Draw base{};
+		base.fire = g.members.front().second;
+		base.kind = kindIndex;
+		base.speed = base.fireGain = 0.0f;
+		base.tint = { 0.0f, 0.0f, 0.0f };
+		for (auto* f : u.fires) {
+			base.speed += f->speed;
+			base.fireGain += f->gain;
+			base.tint = { base.tint.x + f->tint.x, base.tint.y + f->tint.y, base.tint.z + f->tint.z };
+		}
+		const float inv = 1.0f / static_cast<float>(u.fires.size());
+		base.speed *= inv;
+		base.fireGain *= inv;
+		base.tint = { base.tint.x * inv, base.tint.y * inv, base.tint.z * inv };
+		base.phase = base.fire->phase;
+		base.gain = 1.0f;
+		base.distance = u.distance;
+		const float sizeScale = settings.SizeScale / 0.8f;  // 0.8 (the default) = the fuel's own footprint
+		const uint32_t key = g.members.front().first;
+		if (!kind.line) {
+			// the kind's visible flames (refFlameRadius across, kFlameShare of its height) fill the fuel footprint and the
+			// original flame's height: scaled per axis
+			const float sx = 0.5f * ex / std::max(kind.refFlameRadius, 1.0f) * sizeScale;
+			const float sy = 0.5f * ey / std::max(kind.refFlameRadius, 1.0f) * sizeScale;
+			const float sz = g.height / std::max(kFlameShare * kind.sizeUnits.z, 1.0f) * sizeScale;
+			Draw d = base;
+			d.size = { kind.sizeUnits.x * sx, kind.sizeUnits.y * sy, kind.sizeUnits.z * sz };
+			d.bottom = { centre.x + kind.originUnits.x * sx, centre.y + kind.originUnits.y * sy, g.top + kind.originUnits.z * sz };
+			d.yaw = ((key * 2654435761u) >> 31) ? 3.14159265f : 0.0f;  // a half turn keeps the box on the footprint
+			u.draws.push_back(d);
 		} else {
-			SetCardsHidden(*d.fire, false);
+			// line pieces end to end along the fuel's long axis, each the fuel's width across, the original flame's height
+			const float s = width / std::max(kind.refWidth, 1.0f) * sizeScale;
+			const int tiles = std::clamp(static_cast<int>(std::round(length / std::max(kind.sizeUnits.y * s * 0.85f, 1.0f))), 1, std::max(detection.maxTiles, 1));
+			const float step = length / static_cast<float>(tiles);
+			const float sy = step / std::max(0.85f * kind.sizeUnits.y, 1.0f) * sizeScale;
+			const float sz = g.height / std::max(0.5f * kind.sizeUnits.z, 1.0f) * sizeScale;
+			const float lineYaw = alongX ? -1.5707963f : 0.0f;
+			for (int t = 0; t < tiles; t++) {
+				Draw d = base;
+				RE::NiPoint3 c = centre;
+				(alongX ? c.x : c.y) += (static_cast<float>(t) + 0.5f) * step - 0.5f * length;
+				const uint32_t h = (key * 2654435761u) ^ (static_cast<uint32_t>(t + 1) * 40503u);
+				const float zt = sz * (0.85f + 0.15f * static_cast<float>(h % 1000u) / 1000.0f);  // each piece its own height
+				d.size = { kind.sizeUnits.x * s, kind.sizeUnits.y * sy, kind.sizeUnits.z * zt };
+				d.bottom = { c.x, c.y, g.top + kind.originUnits.z * zt };
+				d.yaw = lineYaw + (t % 2 ? 3.14159265f : 0.0f);
+				d.phase = base.phase + 7.3f * static_cast<float>(t);
+				d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;
+				const bool first = t == 0, last = t == tiles - 1, flipped = (t % 2) != 0;
+				d.fadeLo = (first && !flipped) || (last && flipped);
+				d.fadeHi = (last && !flipped) || (first && flipped);
+				u.draws.push_back(d);
+			}
+		}
+		if (drawLogged.insert(key).second)
+			logger::info("[VolumetricFire] draw group {:08X}: {} fire(s), kind {}, {} piece(s); footprint {:.0f} x {:.0f}, flame height {:.0f}; piece size {:.0f} x {:.0f} x {:.0f}, bottom ({:.0f}, {:.0f}, {:.0f}); gain {:.2f} speed {:.2f}",
+				key, u.fires.size(), kind.name, u.draws.size(), ex, ey, g.height, u.draws.front().size.x, u.draws.front().size.y, u.draws.front().size.z,
+				u.draws.front().bottom.x, u.draws.front().bottom.y, u.draws.front().bottom.z, base.fireGain, base.speed);
+		units.push_back(std::move(u));
+	}
+	// nearest first; ties by the first fire's FormID-ordered position, so the choice does not depend on map order
+	std::stable_sort(units.begin(), units.end(), [](const Unit& a, const Unit& b) { return a.distance < b.distance; });
+	draws.clear();
+	int smallKept = 0, largeKept = 0;
+	for (auto& u : units) {
+		if (u.isSmall ? smallKept < settings.MaxSmallFires : largeKept < settings.MaxFires) {
+			draws.insert(draws.end(), u.draws.begin(), u.draws.end());
+			(u.isSmall ? smallKept : largeKept)++;
+			for (auto* f : u.fires)
+				SetCardsHidden(*f, settings.HideFlameCards);
+		} else {
+			for (auto* f : u.fires)
+				SetCardsHidden(*f, false);
 		}
 	}
-	draws.swap(kept);
-	for (auto& d : draws)
-		SetCardsHidden(*d.fire, settings.HideFlameCards);
 	for (auto* f : covered)
 		SetCardsHidden(*f, settings.HideFlameCards && !draws.empty());
 	if (draws.empty() && probeBoxes.empty())
@@ -1557,8 +1772,10 @@ void VolumetricFire::DrawFires()
 		return true;
 	};
 	for (auto& d : draws) {
-		const auto& kind = kinds[d.fire->kind];
-		const double t = clockSeconds * d.fire->speed + d.phase;
+		if (d.kind >= kinds.size() || kinds[d.kind].frames.empty())
+			continue;
+		const auto& kind = kinds[d.kind];
+		const double t = clockSeconds * d.speed + d.phase;
 		const uint32_t frame = static_cast<uint32_t>(t * kind.fps) % static_cast<uint32_t>(kind.frames.size());
 
 		FireCB data{};
@@ -1571,9 +1788,10 @@ void VolumetricFire::DrawFires()
 		data.Screen = { dyn.x, dyn.y, 1.0f / dyn.x, 1.0f / dyn.y };
 		for (int i = 0; i < 8; i++)
 			data.P[i] = kind.p[i];
-		data.P[0].w *= settings.Intensity * d.fire->gain * d.gain;
+		data.P[0].w *= settings.Intensity * d.fireGain * d.gain;
+		data.P[1].y = std::max(settings.CoreBoost, 0.0f);  // the hot core
 		// the cards' emissive hue, a quarter of the way: a blue or green fire mod reads as such, a white one changes nothing
-		const float3 tint{ 0.75f + 0.25f * d.fire->tint.x, 0.75f + 0.25f * d.fire->tint.y, 0.75f + 0.25f * d.fire->tint.z };
+		const float3 tint{ 0.75f + 0.25f * d.tint.x, 0.75f + 0.25f * d.tint.y, 0.75f + 0.25f * d.tint.z };
 		data.P[8] = { settings.Highlight, tint.x, tint.y, tint.z };
 		data.P[9] = { settings.TopFade, Util::IsInterior() ? settings.IndoorSmoke : 1.0f, d.fadeLo ? 1.0f : 0.0f, d.fadeHi ? 1.0f : 0.0f };
 		// torches march at the low step and without the smoke shadow taps: dozens of sconces stay cheap
