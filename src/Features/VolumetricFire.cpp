@@ -233,6 +233,11 @@ void VolumetricFire::LoadKinds()
 			k.isSmall = j.value("small", false);
 			k.refFlameHeight = Get(j, "refFlameHeight", k.refFlameHeight);
 			k.refWidth = Get(j, "refWidth", k.refWidth);
+			k.flameBase = std::clamp(Get(j, "flameBase", k.flameBase), 0.0f, 0.9f);
+			k.flameTop = Get(j, "flameTop", k.flameTop);
+			if (k.flameTop <= k.flameBase + 0.05f)
+				k.flameTop = (k.line ? 0.5f : kFlameShare);
+			k.flameTop = std::min(k.flameTop, 1.0f);
 			k.resolution = Get3(j, "resolution", k.resolution);
 			k.flamePeak = Get(j, "flamePeak", 1.0f);
 			k.densityPeak = Get(j, "densityPeak", 1.0f);
@@ -283,7 +288,7 @@ void VolumetricFire::LoadKinds()
 				}
 			}
 			totalBytes += bytes;
-			logger::info("[VolumetricFire] kind {}: {} frames at {} fps, {:.1f} MB of video memory", name, k.frames.size(), k.fps, bytes / 1048576.0);
+			logger::info("[VolumetricFire] kind {}: {} frames at {} fps, {:.1f} MB of video memory; flames {:.2f}..{:.2f} of the box height", name, k.frames.size(), k.fps, bytes / 1048576.0, k.flameBase, k.flameTop);
 			kinds.push_back(std::move(k));
 		} catch (const std::exception& e) {
 			logger::error("[VolumetricFire] {}: {}", jsonPath.string(), e.what());
@@ -437,6 +442,7 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 	int speedCount = 0;
 	float3 tintSum{ 0.0f, 0.0f, 0.0f };
 	a_fire.bed.clear();
+	a_fire.extraFlames.clear();
 	a_fire.particleCards = false;
 	RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geom) {
 		{
@@ -468,8 +474,13 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 		}
 		if (flame && ContainsAny(source + "|" + palette, detection.smallPatterns))
 			a_fire.tooSmall = true;
-		if (!flame)
+		if (!flame) {
+			// a flame-named effect shape on another texture (fxfirewithemberslogs01's Flames02grant06): hidden with the cards
+			const std::string own = Lower(a_geom->name.c_str());
+			if (ContainsAny(own, detection.flameNames) && !ContainsAny(own, detection.ignoreNames) && !ContainsAny(own, { "warp", "smoke", "glow" }))
+				a_fire.extraFlames.emplace_back(a_geom);
 			return RE::BSVisit::BSVisitControl::kContinue;
+		}
 
 		a_fire.cards.emplace_back(a_geom);
 		if (netimmerse_cast<RE::NiParticleSystem*>(a_geom))
@@ -522,6 +533,10 @@ void VolumetricFire::SetCardsHidden(Tracked& a_fire, bool a_hidden)
 	for (auto& card : a_fire.cards) {
 		if (card)
 			card->SetAppCulled(a_hidden);
+	}
+	for (auto& extra : a_fire.extraFlames) {
+		if (extra)
+			extra->SetAppCulled(a_hidden);
 	}
 	a_fire.hidden = a_hidden;
 }
@@ -638,6 +653,7 @@ bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
 		return true;
 	SetCardsHidden(fire, false);
 	fire.cards.clear();
+	fire.extraFlames.clear();
 	fire.tooSmall = false;
 	fire.ref = a_ref->GetHandle();
 	fire.root = root;
@@ -679,9 +695,9 @@ bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
 	if (!kindFound && fire.tooSmall)
 		fire.kind = UINT32_MAX;  // no small kind installed: keeps its cards
 	if (logged.insert(a_id).second) {
-		logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; bed {}{}; {}",
+		logger::info("[VolumetricFire] fire {:08X} base {:08X} '{}' model '{}': {} card(s) [{}]; bounds {:.0f} x {:.0f} x {:.0f} at ({:.0f}, {:.0f}, {:.0f}); tiles {}; gain {:.2f}; speed {:.2f}; other flame shapes hidden with them {}; bed {}{}; {}",
 			a_id, base->GetFormID(), base->GetName(), modelPath, fire.cards.size(), found,
-			fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed, fire.bed.size(), fire.particleCards ? ", particle flames" : "",
+			fp.hi.x - fp.lo.x, fp.hi.y - fp.lo.y, fp.height, (fp.lo.x + fp.hi.x) * 0.5f, (fp.lo.y + fp.hi.y) * 0.5f, fp.lo.z, fp.tiles, fire.gain, fire.speed, fire.extraFlames.size(), fire.bed.size(), fire.particleCards ? ", particle flames" : "",
 			fire.kind >= kinds.size() ? std::string("torch-sized, no small kind - keeps its cards") : "drawn as " + kinds[fire.kind].name);
 	}
 	return true;
@@ -1656,10 +1672,12 @@ void VolumetricFire::DrawFires()
 			// original flame's height: scaled per axis
 			const float sx = 0.5f * ex / std::max(kind.refFlameRadius, 1.0f) * sizeScale;
 			const float sy = 0.5f * ey / std::max(kind.refFlameRadius, 1.0f) * sizeScale;
-			const float sz = g.height / std::max(kFlameShare * kind.sizeUnits.z, 1.0f) * sizeScale;
+			// the flames fill flameBase..flameTop of the box: that band is the original flame's height, and flameBase sits on
+			// the fuel top (the box's empty floor goes down into the fuel)
+			const float sz = g.height / std::max((kind.flameTop - kind.flameBase) * kind.sizeUnits.z, 1.0f) * sizeScale;
 			Draw d = base;
 			d.size = { kind.sizeUnits.x * sx, kind.sizeUnits.y * sy, kind.sizeUnits.z * sz };
-			d.bottom = { centre.x + kind.originUnits.x * sx, centre.y + kind.originUnits.y * sy, g.top + kind.originUnits.z * sz };
+			d.bottom = { centre.x + kind.originUnits.x * sx, centre.y + kind.originUnits.y * sy, g.top - kind.flameBase * d.size.z + kind.originUnits.z * sz };
 			d.yaw = ((key * 2654435761u) >> 31) ? 3.14159265f : 0.0f;  // a half turn keeps the box on the footprint
 			u.draws.push_back(d);
 		} else {
@@ -1668,7 +1686,7 @@ void VolumetricFire::DrawFires()
 			const int tiles = std::clamp(static_cast<int>(std::round(length / std::max(kind.sizeUnits.y * s * 0.85f, 1.0f))), 1, std::max(detection.maxTiles, 1));
 			const float step = length / static_cast<float>(tiles);
 			const float sy = step / std::max(0.85f * kind.sizeUnits.y, 1.0f) * sizeScale;
-			const float sz = g.height / std::max(0.5f * kind.sizeUnits.z, 1.0f) * sizeScale;
+			const float sz = g.height / std::max((kind.flameTop - kind.flameBase) * kind.sizeUnits.z, 1.0f) * sizeScale;
 			const float lineYaw = alongX ? -1.5707963f : 0.0f;
 			for (int t = 0; t < tiles; t++) {
 				Draw d = base;
@@ -1677,7 +1695,7 @@ void VolumetricFire::DrawFires()
 				const uint32_t h = (key * 2654435761u) ^ (static_cast<uint32_t>(t + 1) * 40503u);
 				const float zt = sz * (0.85f + 0.15f * static_cast<float>(h % 1000u) / 1000.0f);  // each piece its own height
 				d.size = { kind.sizeUnits.x * s, kind.sizeUnits.y * sy, kind.sizeUnits.z * zt };
-				d.bottom = { c.x, c.y, g.top + kind.originUnits.z * zt };
+				d.bottom = { c.x, c.y, g.top - kind.flameBase * kind.sizeUnits.z * zt + kind.originUnits.z * zt };
 				d.yaw = lineYaw + (t % 2 ? 3.14159265f : 0.0f);
 				d.phase = base.phase + 7.3f * static_cast<float>(t);
 				d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;

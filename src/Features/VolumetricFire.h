@@ -80,6 +80,10 @@ struct VolumetricFire : Feature
 		bool isSmall = false;                           // a torch / sconce flame: sized by the flame's height, its own budget
 		float refFlameHeight = 33.0f;                   // small kinds: the visible flame's height (units) at scale 1
 		float refWidth = 40.0f;                         // line kinds: the flames' width (units) at scale 1
+		// where the flames sit in the box (0..1 of its height, from the baked volume): below flameBase the box is empty, above
+		// flameTop only smoke. A fuel-anchored volume puts flameBase on the fuel top and flameTop at the original flame's top
+		float flameBase = 0.0f;
+		float flameTop = -1.0f;  // < 0 = the old shares (kFlameShare round, 0.5 line)
 		float3 resolution = { 64.0f, 64.0f, 128.0f };
 		float flamePeak = 1.0f, densityPeak = 1.0f;
 		float voxelCm = 1.0f;          // the source voxel (cm): the look's per-cm values
@@ -109,6 +113,9 @@ struct VolumetricFire : Feature
 		// release (and so its destruction) then ran inside our draw. Valid only while ref->Get3D() == root (Alive())
 		RE::NiAVObject* root = nullptr;  // the reference's 3D when found (a new 3D = found again)
 		std::vector<RE::NiAVObject*> cards;
+		// other flame-named effect shapes (a pit's log-hugging flame mesh on a texture outside FlameTextures): not measured,
+		// only hidden with the cards where the volume is drawn
+		std::vector<RE::NiAVObject*> extraFlames;
 		std::vector<RE::NiAVObject*> bed;  // the burning wood / coals the flames sit on (vanilla meshes): the volume's floor
 		bool particleCards = false;        // a flame is a particle emitter: its bound is where the particles fly, not the fire
 		uint32_t kind = 0;
