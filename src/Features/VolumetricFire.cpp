@@ -1,5 +1,6 @@
 #include "VolumetricFire.h"
 
+#include <DirectXPackedVector.h>
 #include <DirectXTex.h>
 #include <imgui.h>
 
@@ -297,6 +298,14 @@ namespace
 		return false;
 	}
 
+	std::string JoinList(const std::vector<std::string>& a_list)
+	{
+		std::string out;
+		for (auto& item : a_list)
+			out += (out.empty() ? "" : ",") + item;
+		return out;
+	}
+
 	std::vector<std::string> SplitList(const char* a_value)
 	{
 		std::vector<std::string> out;
@@ -383,6 +392,16 @@ void VolumetricFire::LoadDetection()
 		detection.hearthPatterns = v;
 	detection.hearthRatio = static_cast<float>(ini.GetDoubleValue("Kinds", "HearthRatio", detection.hearthRatio));
 	detection.smallHeightPerRadius = static_cast<float>(ini.GetDoubleValue("Kinds", "SmallHeightPerRadius", detection.smallHeightPerRadius));
+	if (auto v = SplitList(ini.GetValue("Fuel", "FuelNames", nullptr)); !v.empty())
+		detection.fuelNames = v;
+	if (auto v = SplitList(ini.GetValue("Fuel", "CoalNames", nullptr)); !v.empty())
+		detection.coalNames = v;
+	if (auto v = SplitList(ini.GetValue("Fuel", "Exclude", nullptr)); !v.empty())
+		detection.fuelExclude = v;
+	detection.fuelProbe = ini.GetBoolValue("Fuel", "Probe", detection.fuelProbe);
+	detection.fuelBoxes = ini.GetBoolValue("Fuel", "DebugBoxes", detection.fuelBoxes);
+	detection.heightCap = static_cast<float>(ini.GetDoubleValue("Fuel", "HeightCap", detection.heightCap));
+	detection.neighbourReach = static_cast<float>(ini.GetDoubleValue("Fuel", "NeighbourReach", detection.neighbourReach));
 	CSimpleIniA::TNamesDepend keys;
 	if (ini.GetAllKeys("Overrides", keys)) {
 		for (auto& k : keys) {
@@ -397,6 +416,9 @@ void VolumetricFire::LoadDetection()
 	}
 	logger::info("[VolumetricFire] Detection.ini: {} flame texture patterns, {} ignore patterns, {} overrides, scroller rule {}",
 		detection.flameTextures.size(), detection.ignore.size(), detection.overrides.size(), detection.scrollerRule);
+	logger::info("[VolumetricFire] fuel probe {}, debug boxes {}, height cap {:.2f}, reach {:.0f}; wood names [{}], coal names [{}]",
+		detection.fuelProbe, detection.fuelBoxes, detection.heightCap, detection.neighbourReach,
+		JoinList(detection.fuelNames), JoinList(detection.coalNames));
 }
 
 // the flame cards of one reference's 3D: effect-shader geometry whose source or palette texture is a known flame texture,
@@ -509,6 +531,7 @@ void VolumetricFire::GameReset()
 	tracked.clear();
 	logged.clear();
 	drawLogged.clear();
+	groupLogged.clear();
 	scanCountdown = 0;
 	work.clear();
 	retry.clear();
@@ -611,6 +634,8 @@ bool VolumetricFire::Classify(RE::FormID a_id, int& a_newBases)
 	fire.ref = a_ref->GetHandle();
 	fire.root = root;
 	fire.kind = 0;
+	fire.fuel = {};
+	fire.fuel.nextFrame = frameIndex + 2;  // placed and bounded first
 	fire.phase = static_cast<float>((a_id * 2654435761u) % 10007u) / 10007.0f * 60.0f;
 	std::string found;
 	FindCards(root, fire, found);
@@ -716,6 +741,430 @@ void VolumetricFire::ScanFires()
 	}
 }
 
+////////////////////////////////////////////////////////////////////////////////////
+// The fuel probe (design: 4. plans\volumetric-fire-mesh-anchored-design.md, build step 1): log-only. For each fire, the
+// wood / coal it burns on - in its own 3D first, then in a neighbour's, then coal, then the flame's foot - read from the
+// loaded geometry (the CPU vertex copy where the game keeps one, the shapes' bounds otherwise), fires on the same fuel
+// grouped, and the volume the 2026-12-02 decisions call for computed and outlined. Nothing here changes the drawing.
+
+namespace
+{
+	// a shape's model-space positions out of a CPU vertex copy; SEH-guarded (no C++ objects in this frame): a stale or
+	// odd buffer gives up instead of faulting
+	bool CopyPositions(const std::uint8_t* a_data, std::uint32_t a_count, std::uint32_t a_stride, bool a_full, float* a_out)
+	{
+		__try {
+			for (std::uint32_t i = 0; i < a_count; i++) {
+				const std::uint8_t* v = a_data + static_cast<size_t>(i) * a_stride;
+				if (a_full) {
+					const float* f = reinterpret_cast<const float*>(v);
+					a_out[i * 3 + 0] = f[0];
+					a_out[i * 3 + 1] = f[1];
+					a_out[i * 3 + 2] = f[2];
+				} else {
+					const auto* h = reinterpret_cast<const std::uint16_t*>(v);
+					a_out[i * 3 + 0] = DirectX::PackedVector::XMConvertHalfToFloat(h[0]);
+					a_out[i * 3 + 1] = DirectX::PackedVector::XMConvertHalfToFloat(h[1]);
+					a_out[i * 3 + 2] = DirectX::PackedVector::XMConvertHalfToFloat(h[2]);
+				}
+			}
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
+		}
+	}
+
+	// one shape in world space: its box and its vertex heights (from the vertices when the game keeps a CPU copy)
+	struct ShapeRead
+	{
+		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		std::vector<float> zs;
+		std::uint32_t verts = 0;    // the shape's vertex count (its runtime data)
+		const char* source = "none";  // raw / dynamic / bound
+		bool rawPresent = false;    // rendererData->rawVertexData not null
+		bool skinned = false;
+	};
+
+	void Grow(RE::NiPoint3& a_lo, RE::NiPoint3& a_hi, const RE::NiPoint3& a_p)
+	{
+		a_lo = { std::min(a_lo.x, a_p.x), std::min(a_lo.y, a_p.y), std::min(a_lo.z, a_p.z) };
+		a_hi = { std::max(a_hi.x, a_p.x), std::max(a_hi.y, a_p.y), std::max(a_hi.z, a_p.z) };
+	}
+
+	bool ReadShape(RE::BSGeometry* a_geom, ShapeRead& a_out)
+	{
+		if (!a_geom)
+			return false;
+		const auto& world = a_geom->world;
+		auto& geo = a_geom->GetGeometryRuntimeData();
+		a_out.skinned = geo.skinInstance != nullptr;
+		std::uint32_t count = 0;
+		if (auto tri = a_geom->AsTriShape())
+			count = tri->GetTrishapeRuntimeData().vertexCount;
+		a_out.verts = count;
+		std::vector<float> pos;
+		if (auto dyn = netimmerse_cast<RE::BSDynamicTriShape*>(a_geom); dyn && count) {
+			auto& dd = dyn->GetDynamicTrishapeRuntimeData();
+			if (dd.dynamicData && dd.dataSize >= count * 16u) {
+				pos.resize(static_cast<size_t>(count) * 3);
+				if (CopyPositions(static_cast<const std::uint8_t*>(dd.dynamicData), count, 16, true, pos.data()))
+					a_out.source = "dynamic";
+				else
+					pos.clear();
+			}
+		}
+		if (pos.empty() && geo.rendererData) {
+			a_out.rawPresent = geo.rendererData->rawVertexData != nullptr;
+			const auto desc = geo.rendererData->vertexDesc;
+			std::uint64_t descBits = 0;
+			std::memcpy(&descBits, &desc, sizeof(descBits));  // the low nibble: the vertex size / 4
+			const std::uint32_t stride = static_cast<std::uint32_t>(descBits & 0xF) * 4;
+			const bool full = desc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC);
+			if (a_out.rawPresent && count && count < 65536 && stride >= (full ? 12u : 6u) && !a_out.skinned) {
+				pos.resize(static_cast<size_t>(count) * 3);
+				if (CopyPositions(geo.rendererData->rawVertexData, count, stride, full, pos.data()))
+					a_out.source = "raw";
+				else
+					pos.clear();
+			}
+		}
+		if (!pos.empty()) {
+			a_out.zs.reserve(pos.size() / 3);
+			for (size_t i = 0; i + 2 < pos.size(); i += 3) {
+				const RE::NiPoint3 p = world * RE::NiPoint3{ pos[i], pos[i + 1], pos[i + 2] };
+				if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+					continue;
+				Grow(a_out.lo, a_out.hi, p);
+				a_out.zs.push_back(p.z);
+			}
+			if (!a_out.zs.empty())
+				return true;
+			a_out.source = "none";
+		}
+		// the fallback: the shape's own world bound (a sphere, but per shape)
+		const auto& b = a_geom->worldBound;
+		if (b.radius <= 0.0f)
+			return false;
+		a_out.source = "bound";
+		Grow(a_out.lo, a_out.hi, b.center - RE::NiPoint3{ b.radius, b.radius, b.radius });
+		Grow(a_out.lo, a_out.hi, b.center + RE::NiPoint3{ b.radius, b.radius, b.radius });
+		a_out.zs.push_back(b.center.z);
+		return true;
+	}
+
+	float Percentile(std::vector<float> a_values, float a_p)
+	{
+		if (a_values.empty())
+			return 0.0f;
+		const size_t k = std::min(a_values.size() - 1, static_cast<size_t>(a_p * static_cast<float>(a_values.size() - 1) + 0.5f));
+		std::nth_element(a_values.begin(), a_values.begin() + k, a_values.end());
+		return a_values[k];
+	}
+
+	// the fuel shapes of one 3D, of one tier (1 wood, 2 coal), merged
+	struct FuelScan
+	{
+		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		std::vector<float> zs;
+		std::string shapes;  // name(source, vertices, raw yes/no)
+		int raw = 0, noRaw = 0, bound = 0, dynamic = 0, tooBig = 0;
+		std::uint32_t verts = 0;
+		bool any = false;
+		RE::NiPoint3 Centre() const { return (lo + hi) * 0.5f; }
+	};
+
+	constexpr float kFuelShapeMaxRadius = 400.0f;  // a "wood" shape bigger than this is a building, not a fire's fuel
+
+	int FuelTier(RE::BSGeometry* a_geom, const VolumetricFire::Detection& a_d)
+	{
+		if (!a_geom || netimmerse_cast<RE::NiParticleSystem*>(a_geom))
+			return 0;
+		const std::string n = Lower(a_geom->name.c_str());
+		if (n.empty() || ContainsAny(n, a_d.fuelExclude))
+			return 0;
+		auto prop = a_geom->GetGeometryRuntimeData().shaderProperty.get();
+		const bool effect = prop && netimmerse_cast<RE::BSEffectShaderProperty*>(prop);
+		if (!effect && ContainsAny(n, a_d.fuelNames))  // wood: lit geometry, never an effect card
+			return 1;
+		if (ContainsAny(n, a_d.coalNames))
+			return 2;
+		return 0;
+	}
+
+	void ScanFuel(RE::NiAVObject* a_root, int a_tier, const VolumetricFire::Detection& a_d, FuelScan& a_out, const std::vector<RE::NiAVObject*>* a_skip = nullptr)
+	{
+		if (!a_root)
+			return;
+		RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geom) {
+			if (!a_geom || FuelTier(a_geom, a_d) != a_tier)
+				return RE::BSVisit::BSVisitControl::kContinue;
+			if (a_skip && std::find(a_skip->begin(), a_skip->end(), a_geom) != a_skip->end())
+				return RE::BSVisit::BSVisitControl::kContinue;  // one of the fire's own flame cards
+			if (a_geom->worldBound.radius > kFuelShapeMaxRadius) {
+				a_out.tooBig++;
+				return RE::BSVisit::BSVisitControl::kContinue;
+			}
+			ShapeRead s;
+			if (!ReadShape(a_geom, s))
+				return RE::BSVisit::BSVisitControl::kContinue;
+			Grow(a_out.lo, a_out.hi, s.lo);
+			Grow(a_out.lo, a_out.hi, s.hi);
+			a_out.zs.insert(a_out.zs.end(), s.zs.begin(), s.zs.end());
+			a_out.verts += s.verts;
+			const std::string_view src = s.source;
+			(src == "raw" ? a_out.raw : src == "dynamic" ? a_out.dynamic : a_out.bound)++;
+			if (!s.rawPresent)
+				a_out.noRaw++;
+			if (a_out.shapes.size() < 300) {
+				const auto& wb = a_geom->worldBound;
+				a_out.shapes += std::format("{}'{}' {} {}v raw {} box {:.0f}x{:.0f}x{:.0f} vs sphere r {:.0f}{}", a_out.shapes.empty() ? "" : ", ", a_geom->name.c_str(), s.source, s.verts,
+					s.rawPresent ? "yes" : "no", s.hi.x - s.lo.x, s.hi.y - s.lo.y, s.hi.z - s.lo.z, wb.radius, s.skinned ? " skinned" : "");
+			}
+			a_out.any = true;
+			return RE::BSVisit::BSVisitControl::kContinue;
+		});
+	}
+
+	const char* HowName(VolumetricFire::Tracked::Fuel::How a_how)
+	{
+		using How = VolumetricFire::Tracked::Fuel::How;
+		switch (a_how) {
+		case How::kOwnWood:
+			return "own wood";
+		case How::kNeighbourWood:
+			return "neighbour wood";
+		case How::kOwnCoal:
+			return "own coal";
+		case How::kNeighbourCoal:
+			return "neighbour coal";
+		case How::kFoot:
+			return "no fuel: flame foot";
+		case How::kSmall:
+			return "torch-sized: flame foot";
+		default:
+			return "none";
+		}
+	}
+}
+
+void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
+{
+	using How = Tracked::Fuel::How;
+	auto& fuel = a_fire.fuel;
+	if (!Alive(a_fire)) {
+		fuel.nextFrame = frameIndex + kScanInterval;
+		return;
+	}
+	auto ref = a_fire.ref.get();
+	auto base = ref ? ref->GetBaseObject() : nullptr;
+	if (!ref || !base) {
+		fuel.done = true;
+		return;
+	}
+	fuel.tries++;
+
+	// the flame cards' own world box: the flame's base (x, y) and its top / foot
+	RE::NiPoint3 flo{ FLT_MAX, FLT_MAX, FLT_MAX }, fhi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+	int cardsRaw = 0, cardsBound = 0;
+	for (auto* card : a_fire.cards) {
+		auto geom = card ? card->AsGeometry() : nullptr;
+		ShapeRead s;
+		if (!geom || !ReadShape(geom, s))
+			continue;
+		Grow(flo, fhi, s.lo);
+		Grow(flo, fhi, s.hi);
+		(std::string_view(s.source) == "bound" ? cardsBound : cardsRaw)++;
+	}
+	if (flo.x > fhi.x) {
+		logger::warn("[VolumetricFire] fuel {:08X}: no readable flame card - probe skipped", a_id);
+		fuel.done = true;
+		return;
+	}
+	fuel.flameLo = flo;
+	fuel.flameHi = fhi;
+	fuel.flameTop = fhi.z;
+	fuel.flameFoot = flo.z;
+	const RE::NiPoint3 flameBase{ 0.5f * (flo.x + fhi.x), 0.5f * (flo.y + fhi.y), flo.z };
+
+	FuelScan chosen;
+	RE::FormID chosenRef = 0;
+	How how = How::kFoot;
+	int walked = 0, inRange = 0;
+	if (a_fire.tooSmall) {
+		how = How::kSmall;
+	} else {
+		FuelScan ownWood, ownCoal;
+		ScanFuel(a_fire.root, 1, detection, ownWood, &a_fire.cards);
+		ScanFuel(a_fire.root, 2, detection, ownCoal, &a_fire.cards);
+		FuelScan nbWood, nbCoal;
+		RE::FormID nbWoodRef = 0, nbCoalRef = 0;
+		float nbWoodDist = FLT_MAX, nbCoalDist = FLT_MAX;
+		if (!ownWood.any) {
+			// a neighbour's fuel under the flame's base: plain distance (the pit's pieces have no links), once per probe
+			auto tes = RE::TES::GetSingleton();
+			const float reach = std::max(detection.neighbourReach, 0.5f * std::max(fhi.x - flo.x, fhi.y - flo.y));
+			auto consider = [&](RE::TESObjectREFR* a_other) {
+				if (!a_other || a_other == ref.get() || a_other->IsDisabled() || a_other->IsDeleted() || a_other->Is(RE::FormType::ActorCharacter))
+					return;
+				auto otherRoot = a_other->Get3D();
+				auto otherBase = a_other->GetBaseObject();
+				if (!otherRoot || !otherBase)
+					return;
+				inRange++;
+				auto known = baseFuel.find(otherBase->GetFormID());
+				if (known != baseFuel.end() && known->second == 0)
+					return;
+				if (walked >= 48)
+					return;
+				walked++;
+				FuelScan w, c;
+				ScanFuel(otherRoot, 1, detection, w);
+				ScanFuel(otherRoot, 2, detection, c);
+				if (known == baseFuel.end()) {
+					auto model = otherBase->As<RE::TESModel>();
+					const std::string path = model && model->GetModel() ? Lower(model->GetModel()) : std::string{};
+					baseFuel[otherBase->GetFormID()] = ContainsAny(path, detection.ignore) ? 0 : static_cast<uint8_t>((w.any ? 1 : 0) | (c.any ? 2 : 0));
+					if (ContainsAny(path, detection.ignore))
+						return;
+				}
+				// the flame's base must lie over the fuel's footprint (with a margin), and the fuel near its height
+				auto under = [&](const FuelScan& f, float& a_dist) {
+					if (!f.any)
+						return false;
+					const float margin = std::max(8.0f, 0.15f * std::max(f.hi.x - f.lo.x, f.hi.y - f.lo.y));
+					if (flameBase.x < f.lo.x - margin || flameBase.x > f.hi.x + margin || flameBase.y < f.lo.y - margin || flameBase.y > f.hi.y + margin)
+						return false;
+					if (f.lo.z > flameBase.z + 64.0f || f.hi.z < flameBase.z - 96.0f)
+						return false;
+					const auto c2 = f.Centre();
+					a_dist = std::sqrt((c2.x - flameBase.x) * (c2.x - flameBase.x) + (c2.y - flameBase.y) * (c2.y - flameBase.y));
+					return true;
+				};
+				float d = 0.0f;
+				if (under(w, d) && d < nbWoodDist) {
+					nbWoodDist = d;
+					nbWood = std::move(w);
+					nbWoodRef = a_other->GetFormID();
+				}
+				if (under(c, d) && d < nbCoalDist) {
+					nbCoalDist = d;
+					nbCoal = std::move(c);
+					nbCoalRef = a_other->GetFormID();
+				}
+			};
+			if (tes) {
+				tes->ForEachReferenceInRange(ref.get(), reach + 64.0f, [&](RE::TESObjectREFR* a_other) {
+					consider(a_other);
+					return RE::BSContainer::ForEachResult::kContinue;
+				});
+			} else {
+				logger::warn("[VolumetricFire] fuel {:08X}: no TES singleton - neighbour search skipped", a_id);
+			}
+		}
+		if (ownWood.any) {
+			how = How::kOwnWood, chosen = std::move(ownWood), chosenRef = a_id;
+		} else if (nbWood.any) {
+			how = How::kNeighbourWood, chosen = std::move(nbWood), chosenRef = nbWoodRef;
+		} else if (ownCoal.any) {
+			how = How::kOwnCoal, chosen = std::move(ownCoal), chosenRef = a_id;
+		} else if (nbCoal.any) {
+			how = How::kNeighbourCoal, chosen = std::move(nbCoal), chosenRef = nbCoalRef;
+		}
+	}
+
+	fuel.how = how;
+	fuel.fuelRef = chosen.any ? chosenRef : 0;
+	if (chosen.any) {
+		fuel.lo = chosen.lo;
+		fuel.hi = chosen.hi;
+		fuel.topZ = Percentile(chosen.zs, 0.8f);
+	} else {
+		fuel.lo = { flo.x, flo.y, flo.z };
+		fuel.hi = { fhi.x, fhi.y, flo.z };
+		fuel.topZ = flo.z;
+	}
+	// a fire that found no wood may be waiting for a neighbour's 3D: looked at again twice, about 2 s apart
+	const bool again = !a_fire.tooSmall && how != How::kOwnWood && how != How::kNeighbourWood && fuel.tries < 3;
+	fuel.done = !again;
+	if (again)
+		fuel.nextFrame = frameIndex + 120;
+
+	logger::info("[VolumetricFire] fuel {:08X} base {:08X} '{}': {}{}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), z {:.0f}..{:.0f}, top z {:.0f} (80th pct of {} heights); vertex source raw {} / dynamic {} / bound {} shape(s), rawVertexData null on {}{}; flame box {:.0f} x {:.0f}, foot z {:.0f}, top z {:.0f} (cards: {} vertex, {} bound); neighbours in range {}, walked {}; try {}{}{}{}",
+		a_id, base->GetFormID(), base->GetName(), HowName(how), chosen.any ? std::format(" from {:08X}", chosenRef) : std::string{},
+		fuel.hi.x - fuel.lo.x, fuel.hi.y - fuel.lo.y, 0.5f * (fuel.lo.x + fuel.hi.x), 0.5f * (fuel.lo.y + fuel.hi.y), fuel.lo.z, fuel.hi.z, fuel.topZ, chosen.zs.size(),
+		chosen.raw, chosen.dynamic, chosen.bound, chosen.noRaw, chosen.tooBig ? std::format(", {} too big", chosen.tooBig) : std::string{},
+		fhi.x - flo.x, fhi.y - flo.y, flo.z, fhi.z, cardsRaw, cardsBound, inRange, walked, fuel.tries, again ? " (again later)" : "",
+		chosen.shapes.empty() ? "" : "; shapes: ", chosen.shapes);
+}
+
+void VolumetricFire::ProbeAll(const RE::NiPoint3& a_eye)
+{
+	if (!detection.fuelProbe)
+		return;
+	int probes = 0;
+	for (auto& [id, fire] : tracked) {
+		if (fire.fuel.done || static_cast<int32_t>(frameIndex - fire.fuel.nextFrame) < 0)
+			continue;
+		auto ref = fire.ref.get();
+		if (!ref || ref->GetPosition().GetDistance(a_eye) > settings.MaxDistance + 2000.0f)
+			continue;
+		ProbeFuel(id, fire);
+		if (++probes >= 4)  // a few walks per frame
+			break;
+	}
+}
+
+// fires on the same fuel are one group: one volume, footprint from the fuel, height from the tallest flame (capped)
+std::vector<VolumetricFire::ProbeBox> VolumetricFire::BuildProbeGroups(const RE::NiPoint3& a_eye)
+{
+	using How = Tracked::Fuel::How;
+	std::vector<ProbeBox> boxes;
+	if (!detection.fuelProbe)
+		return boxes;
+	std::map<std::uint64_t, std::vector<std::pair<RE::FormID, const Tracked*>>> groups;
+	for (auto& [id, fire] : tracked) {
+		const auto how = fire.fuel.how;
+		if (how == How::kNone || how == How::kSmall || !Alive(fire))
+			continue;
+		const std::uint64_t key = fire.fuel.fuelRef ? fire.fuel.fuelRef : ((1ull << 32) | id);
+		groups[key].emplace_back(id, &fire);
+	}
+	for (auto& [key, members] : groups) {
+		std::sort(members.begin(), members.end());
+		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		float top = -FLT_MAX, flameTop = -FLT_MAX;
+		How how = How::kFoot;
+		std::string ids;
+		for (auto& [id, f] : members) {
+			Grow(lo, hi, f->fuel.lo);
+			Grow(lo, hi, f->fuel.hi);
+			top = std::max(top, f->fuel.topZ);
+			flameTop = std::max(flameTop, f->fuel.flameTop);
+			how = std::min(how, f->fuel.how);  // the best tier any member found
+			ids += std::format("{}{:08X} ({})", ids.empty() ? "" : ", ", id, HowName(f->fuel.how));
+		}
+		const float ex = std::max(hi.x - lo.x, 1.0f), ey = std::max(hi.y - lo.y, 1.0f);
+		const float width = std::min(ex, ey);
+		const float flameHeight = std::max(flameTop - top, 1.0f);
+		const float cap = detection.heightCap * width;
+		const float height = std::max(std::min(flameHeight, cap), 1.0f);
+		const RE::NiPoint3 centre{ 0.5f * (lo.x + hi.x), 0.5f * (lo.y + hi.y), top };
+		const std::string line = std::format("group {}: {} fire(s) [{}]; fuel {}{}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), top z {:.0f}; flame top z {:.0f}, flame height {:.0f}, cap {:.0f} ({:.1f} x width {:.0f}); volume {:.0f} x {:.0f} x {:.0f}, bottom z {:.0f}{}",
+			key >> 32 ? std::format("{:08X}*", static_cast<RE::FormID>(key)) : std::format("{:08X}", static_cast<RE::FormID>(key)), members.size(), ids, HowName(how),
+			key >> 32 ? std::string{} : std::format(" in {:08X}", static_cast<RE::FormID>(key)), ex, ey, centre.x, centre.y, top, flameTop, flameHeight, cap, detection.heightCap, width,
+			ex, ey, height, top, flameHeight > cap ? " (capped)" : "");
+		if (groupLogged.insert(line).second)
+			logger::info("[VolumetricFire] {}", line);
+		if (!detection.fuelBoxes || centre.GetDistance(a_eye) > settings.MaxDistance)
+			continue;
+		const float3 fuelColour = how <= How::kNeighbourWood ? float3{ 0.1f, 1.0f, 0.1f } : how <= How::kNeighbourCoal ? float3{ 1.0f, 0.45f, 0.0f } : float3{ 1.0f, 0.1f, 0.1f };
+		if (how != How::kFoot)
+			boxes.push_back({ lo, { hi.x, hi.y, std::max(hi.z, lo.z + 1.0f) }, fuelColour });  // the fuel
+		boxes.push_back({ { lo.x, lo.y, top }, { hi.x, hi.y, top + height }, how == How::kFoot ? fuelColour : float3{ 0.1f, 0.8f, 1.0f } });  // the volume
+	}
+	return boxes;
+}
+
 void VolumetricFire::DrawFires()
 {
 	drawnLastFrame = 0;
@@ -757,6 +1206,13 @@ void VolumetricFire::DrawFires()
 	const auto& fb = globals::game::frameBufferCached;
 	const float4 eye4 = fb.GetCameraPosAdjust();
 	const RE::NiPoint3 eye{ eye4.x, eye4.y, eye4.z };
+
+	// the fuel probe (log + outline boxes only)
+	std::vector<ProbeBox> probeBoxes;
+	if (detection.fuelProbe) {
+		ProbeAll(eye);
+		probeBoxes = BuildProbeGroups(eye);
+	}
 
 	struct Draw
 	{
@@ -958,7 +1414,7 @@ void VolumetricFire::DrawFires()
 		SetCardsHidden(*d.fire, settings.HideFlameCards);
 	for (auto* f : covered)
 		SetCardsHidden(*f, settings.HideFlameCards && !draws.empty());
-	if (draws.empty())
+	if (draws.empty() && probeBoxes.empty())
 		return;
 
 	// far to near: each pass blends over the ones behind it
@@ -997,6 +1453,28 @@ void VolumetricFire::DrawFires()
 	ID3D11ShaderResourceView* depthSRV = Util::GetCurrentSceneDepthSRV(false);
 
 	const Matrix& viewProj = fb.GetCameraViewProj();
+	// a box's screen rectangle (the whole screen when a corner is behind the camera); false = off screen
+	auto screenRect = [&](const float4& a_boxCenter, const float3& a_size, float a_c, float a_s, D3D11_RECT& rect) {
+		rect = { 0, 0, static_cast<LONG>(dyn.x), static_cast<LONG>(dyn.y) };
+		float2 smin{ FLT_MAX, FLT_MAX }, smax{ -FLT_MAX, -FLT_MAX };
+		for (int i = 0; i < 8; i++) {
+			const float lx = ((i & 1) ? 0.5f : -0.5f) * a_size.x, ly = ((i & 2) ? 0.5f : -0.5f) * a_size.y, lz = (i & 4) ? a_size.z : 0.0f;
+			const float3 p{ a_boxCenter.x + a_c * lx - a_s * ly, a_boxCenter.y + a_s * lx + a_c * ly, a_boxCenter.z + lz };
+			const float4 h = float4::Transform(float4{ p.x, p.y, p.z, 1.0f }, viewProj.Transpose());
+			if (h.w <= 1.0f)
+				return true;
+			const float2 ndc{ h.x / h.w, h.y / h.w };
+			smin = { std::min(smin.x, ndc.x), std::min(smin.y, ndc.y) };
+			smax = { std::max(smax.x, ndc.x), std::max(smax.y, ndc.y) };
+		}
+		if (smax.x < -1.0f || smin.x > 1.0f || smax.y < -1.0f || smin.y > 1.0f)
+			return false;
+		rect.left = static_cast<LONG>(std::floor((std::clamp(smin.x, -1.0f, 1.0f) * 0.5f + 0.5f) * dyn.x));
+		rect.right = static_cast<LONG>(std::ceil((std::clamp(smax.x, -1.0f, 1.0f) * 0.5f + 0.5f) * dyn.x));
+		rect.top = static_cast<LONG>(std::floor((0.5f - std::clamp(smax.y, -1.0f, 1.0f) * 0.5f) * dyn.y));
+		rect.bottom = static_cast<LONG>(std::ceil((0.5f - std::clamp(smin.y, -1.0f, 1.0f) * 0.5f) * dyn.y));
+		return true;
+	};
 	for (auto& d : draws) {
 		const auto& kind = kinds[d.fire->kind];
 		const double t = clockSeconds * d.fire->speed + d.phase;
@@ -1029,31 +1507,9 @@ void VolumetricFire::DrawFires()
 		fireCB->Update(data);
 
 		// the box's screen rectangle (the whole screen when a corner is behind the camera)
-		D3D11_RECT rect{ 0, 0, static_cast<LONG>(dyn.x), static_cast<LONG>(dyn.y) };
-		{
-			float2 smin{ FLT_MAX, FLT_MAX }, smax{ -FLT_MAX, -FLT_MAX };
-			bool behind = false;
-			for (int i = 0; i < 8 && !behind; i++) {
-				const float lx = ((i & 1) ? 0.5f : -0.5f) * d.size.x, ly = ((i & 2) ? 0.5f : -0.5f) * d.size.y, lz = (i & 4) ? d.size.z : 0.0f;
-				const float3 p{ data.BoxCenter.x + c * lx - s * ly, data.BoxCenter.y + s * lx + c * ly, data.BoxCenter.z + lz };
-				const float4 h = float4::Transform(float4{ p.x, p.y, p.z, 1.0f }, viewProj.Transpose());
-				if (h.w <= 1.0f) {
-					behind = true;
-					break;
-				}
-				const float2 ndc{ h.x / h.w, h.y / h.w };
-				smin = { std::min(smin.x, ndc.x), std::min(smin.y, ndc.y) };
-				smax = { std::max(smax.x, ndc.x), std::max(smax.y, ndc.y) };
-			}
-			if (!behind) {
-				if (smax.x < -1.0f || smin.x > 1.0f || smax.y < -1.0f || smin.y > 1.0f)
-					continue;  // off screen
-				rect.left = static_cast<LONG>(std::floor((std::clamp(smin.x, -1.0f, 1.0f) * 0.5f + 0.5f) * dyn.x));
-				rect.right = static_cast<LONG>(std::ceil((std::clamp(smax.x, -1.0f, 1.0f) * 0.5f + 0.5f) * dyn.x));
-				rect.top = static_cast<LONG>(std::floor((0.5f - std::clamp(smax.y, -1.0f, 1.0f) * 0.5f) * dyn.y));
-				rect.bottom = static_cast<LONG>(std::ceil((0.5f - std::clamp(smin.y, -1.0f, 1.0f) * 0.5f) * dyn.y));
-			}
-		}
+		D3D11_RECT rect{};
+		if (!screenRect(data.BoxCenter, d.size, c, s, rect))
+			continue;  // off screen
 		context->RSSetScissorRects(1, &rect);
 
 		ID3D11ShaderResourceView* srvs[2]{ depthSRV, kind.frames[frame].get() };
@@ -1062,9 +1518,34 @@ void VolumetricFire::DrawFires()
 		drawnLastFrame++;
 	}
 
+	globals::profiler->EndPass();
+
+	// the fuel probe's outline boxes (fuel green / orange / red, the computed volume cyan): edges only, seen through the scene
+	if (!probeBoxes.empty()) {
+		globals::profiler->BeginPass("VolumetricFire::Probe");
+		ID3D11ShaderResourceView* depthOnly[2]{ depthSRV, nullptr };
+		context->PSSetShaderResources(0, 2, depthOnly);
+		for (auto& b : probeBoxes) {
+			const float3 size{ std::max(b.hi.x - b.lo.x, 1.0f), std::max(b.hi.y - b.lo.y, 1.0f), std::max(b.hi.z - b.lo.z, 1.0f) };
+			FireCB data{};
+			data.BoxCenter = { 0.5f * (b.lo.x + b.hi.x) - eye.x, 0.5f * (b.lo.y + b.hi.y) - eye.y, b.lo.z - eye.z, 1.0f };
+			data.BoxSize = { size.x, size.y, size.z, 0.0f };
+			data.VolRes = { 1.0f, 1.0f, 1.0f, 1.0f };
+			data.Screen = { dyn.x, dyn.y, 1.0f / dyn.x, 1.0f / dyn.y };
+			data.P[8] = { 0.0f, b.colour.x, b.colour.y, b.colour.z };
+			data.Misc = { 0.0f, 0.0f, 1.0f, 0.0f };  // z: outline mode
+			D3D11_RECT rect{};
+			if (!screenRect(data.BoxCenter, size, 1.0f, 0.0f, rect))
+				continue;
+			fireCB->Update(data);
+			context->RSSetScissorRects(1, &rect);
+			context->Draw(3, 0);
+		}
+		globals::profiler->EndPass();
+	}
+
 	ID3D11ShaderResourceView* nullSRVs[2]{};
 	context->PSSetShaderResources(0, 2, nullSRVs);
-	globals::profiler->EndPass();
 
 	backup.Restore(context);
 	backup.Release();

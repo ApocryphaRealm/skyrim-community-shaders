@@ -117,6 +117,31 @@ struct VolumetricFire : Feature
 		float3 tint = { 1.0f, 1.0f, 1.0f };  // the cards' emissive hue, lightly
 		bool tooSmall = false;               // torch / candle sized: drawn with a small kind if one is installed
 		bool hidden = false;
+
+		// the fuel probe (log + debug box only, no change to the drawing): the wood / coal this fire burns on, read from the
+		// loaded geometry once (world space - references do not move)
+		struct Fuel
+		{
+			enum class How : uint8_t
+			{
+				kNone,
+				kOwnWood,
+				kNeighbourWood,
+				kOwnCoal,
+				kNeighbourCoal,
+				kFoot,
+				kSmall
+			};
+			How how = How::kNone;
+			bool done = false;
+			uint8_t tries = 0;
+			uint32_t nextFrame = 0;
+			RE::FormID fuelRef = 0;                   // the reference whose 3D holds the fuel (0: none)
+			RE::NiPoint3 lo{}, hi{};                  // the fuel's world box (vertices, or bounds as the fallback)
+			float topZ = 0.0f;                        // the fuel's top surface: 80th percentile of its vertex z
+			float flameTop = 0.0f, flameFoot = 0.0f;  // the flame cards' highest and lowest point (world z)
+			RE::NiPoint3 flameLo{}, flameHi{};        // the flame cards' world box
+		} fuel;
 	};
 
 	// the detection data (Data/Shaders/VolumetricFire/Detection.ini, optional): new fire meshes need no per-mod patch
@@ -136,6 +161,14 @@ struct VolumetricFire : Feature
 		std::vector<std::string> hearthPatterns = { "fireplace", "firepit", "hearth" };  // model substrings drawn with the line kind
 		float hearthRatio = 1.4f;                                                        // or a footprint this many times longer than tall
 		float smallHeightPerRadius = 0.85f;                                              // a single torch card's bound is its diagonal: the flame is this x its radius
+		// [Fuel]: the fuel probe (what a fire burns on)
+		std::vector<std::string> fuelNames = { "log", "wood", "firewood", "branch", "deadwood", "book" };  // wood tier (shape names)
+		std::vector<std::string> coalNames = { "coal", "ember", "ash" };                                 // coal tier (shape names)
+		std::vector<std::string> fuelExclude = { "rock", "stone", "collision", "flame", "smoke", "glow", "warp", "flash", "splash" };
+		bool fuelProbe = true;     // log each fire's fuel and each group's volume
+		bool fuelBoxes = true;     // draw the probe's outline boxes (fuel: green / orange, volume: cyan)
+		float heightCap = 2.5f;    // the volume no taller than this x the fuel footprint's width
+		float neighbourReach = 160.0f;  // game units searched around the fire for a neighbour's fuel
 	} detection;
 
 	std::vector<Kind> kinds;
@@ -143,6 +176,8 @@ struct VolumetricFire : Feature
 	std::unordered_map<RE::FormID, bool> baseHasFlames;  // base form -> its 3D carries flame cards (found once per base)
 	std::unordered_set<RE::FormID> logged;               // references already written to the log
 	std::unordered_set<RE::FormID> drawLogged;           // references whose first draw (size, anchor) is logged
+	std::unordered_set<std::string> groupLogged;         // fuel-probe group lines already written (by content)
+	std::unordered_map<RE::FormID, uint8_t> baseFuel;    // base form -> fuel tiers in its 3D (1 wood, 2 coal; found once per base)
 	uint32_t scanCountdown = 0;
 
 	// references to (re)check: queued when their 3D loads or unloads (the game's object-loaded event) and by one sweep of
@@ -186,4 +221,12 @@ private:
 	void UnhideAll();
 	void LoadDetection();
 	bool FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::string& a_found);
+	void ProbeFuel(RE::FormID a_id, Tracked& a_fire);
+	void ProbeAll(const RE::NiPoint3& a_eye);
+	struct ProbeBox
+	{
+		RE::NiPoint3 lo, hi;
+		float3 colour;
+	};
+	std::vector<ProbeBox> BuildProbeGroups(const RE::NiPoint3& a_eye);
 };

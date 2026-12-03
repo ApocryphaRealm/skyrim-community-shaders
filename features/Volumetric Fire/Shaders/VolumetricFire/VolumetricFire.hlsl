@@ -26,7 +26,7 @@ cbuffer FireCB : register(b0)
 	float4 P8;         // x highlight limit (0 = none), yzw the cards' tint
 	float4 P9;         // x top fade start (box height 0..1), y smoke scale (indoors less), z/w fade at the y=0 / y=1 end
 	float4 Grad[16];   // t, linear rgb
-	float4 Misc;       // x gradient stops, y frame, z unused, w noise frame
+	float4 Misc;       // x gradient stops, y frame, z 1 = the fuel probe's outline box (P8.yzw its colour), w noise frame
 };
 
 Texture2D<float> DepthTexture : register(t0);
@@ -79,6 +79,30 @@ float3 Unproject(float2 ndc, float depth)
 	return p.xyz / p.w;
 }
 
+// the fuel probe's outline box (a debug view): the box's edges, seen through the scene - dimmer where something is in front
+float4 DebugOutline(float3 Ou, float3 Du, float3 tlo, float3 thi, float sceneDist)
+{
+	const float tNear = max(max(tlo.x, tlo.y), tlo.z);
+	const float tFar = min(min(thi.x, thi.y), thi.z);
+	if (tFar <= max(tNear, 0.0))
+		discard;
+	float glow = 0.0;
+	[unroll] for (int k = 0; k < 2; ++k)
+	{
+		const float t = k == 0 ? tNear : tFar;
+		if (t <= 0.0)
+			continue;
+		const float3 p = Ou + Du * t;
+		const float3 widthUVW = 2.5 * t * Screen.w / BoxSize.xyz;  // about two pixels at this distance
+		const float3 nearEdge = step(min(p, 1.0 - p), widthUVW);
+		if (dot(nearEdge, 1.0) >= 2.0)
+			glow = max(glow, t > sceneDist ? 0.45 : 1.0);
+	}
+	if (glow <= 0.0)
+		discard;
+	return float4(P8.yzw * glow * 4.0, 1.0);
+}
+
 float4 MainPS(VS_OUTPUT input) : SV_Target0
 {
 	const float2 pix = input.pos.xy;
@@ -101,6 +125,8 @@ float4 MainPS(VS_OUTPUT input) : SV_Target0
 	const float3 invDu = rcp(Du);
 	const float3 ta = (0.0 - Ou) * invDu, tb = (1.0 - Ou) * invDu;
 	const float3 tlo = min(ta, tb), thi = max(ta, tb);
+	if (Misc.z > 0.5)
+		return DebugOutline(Ou, Du, tlo, thi, sceneDist);
 	const float tIn = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
 	const float tOut = min(min(min(thi.x, thi.y), thi.z), sceneDist);
 	if (tOut <= tIn)
