@@ -245,7 +245,9 @@ private:
 	{
 		std::vector<std::pair<RE::FormID, Tracked*>> members;  // sorted by FormID
 		RE::NiPoint3 lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };  // the fuel footprint (world)
-		float top = -FLT_MAX;       // the volume's bottom: the fuel's top surface
+		float top = -FLT_MAX;       // the fuel's top surface (the merge test)
+		float foot = FLT_MAX;       // the lowest original flame foot
+		float base = 0.0f;          // the flames' root: the middle of the fuel pile (not below the original flames' foot)
 		float flameTop = -FLT_MAX;  // the tallest original flame's top (measured once per fire)
 		float height = 1.0f;        // the visible flames' height (capped)
 		Tracked::Fuel::How how = Tracked::Fuel::How::kFoot;
@@ -253,4 +255,5 @@ private:
 	std::vector<Group> BuildGroups(const RE::NiPoint3& a_eye, std::vector<ProbeBox>& a_boxes);
 	std::unordered_map<std::string, uint32_t> groupLineCount;  // group lines logged per group key (a volume that keeps changing logs again, capped)
 	size_t groupsLastFrame = 0;
+	std::unordered_set<std::string> effectsLogged;  // models whose effect shapes were listed (what is hidden and why)
 };

@@ -444,6 +444,7 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 	a_fire.bed.clear();
 	a_fire.extraFlames.clear();
 	a_fire.particleCards = false;
+	std::string effects;  // every effect shape and what was decided for it (logged once per model)
 	RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geom) {
 		{
 			// the bed: logs and coal shapes (any shader) - not flames, smoke, glow, heat haze or the stones
@@ -461,8 +462,21 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 		std::string names = Lower(a_geom->name.c_str());
 		if (a_geom->parent)
 			names += "|" + Lower(a_geom->parent->name.c_str());
-		if (ContainsAny(source, detection.ignoreTextures) || ContainsAny(Lower(a_geom->name.c_str()), detection.ignoreNames))
+		const std::string own = Lower(a_geom->name.c_str());
+		// a flame-named effect shape: hidden with the cards whatever its texture (fxfirewithemberslogs01's Flames02grant06)
+		const bool flameNamed = ContainsAny(own, { "flame" }) && !ContainsAny(own, { "glow", "smoke", "warp", "coal", "ember" });
+		auto note = [&](const char* a_what) {
+			if (effects.size() < 1200)
+				effects += std::format("{}'{}' src '{}' pal '{}' {}", effects.empty() ? "" : " | ", a_geom->name.c_str(), source, palette, a_what);
+		};
+		if (ContainsAny(source, detection.ignoreTextures) || ContainsAny(own, detection.ignoreNames)) {
+			if (flameNamed) {
+				a_fire.extraFlames.emplace_back(a_geom);
+				note("ignored texture/name -> hidden with cards");
+			} else
+				note("ignored");
 			return RE::BSVisit::BSVisitControl::kContinue;
+		}
 		bool flame = ContainsAny(source, detection.flameTextures) || ContainsAny(palette, detection.flameTextures);
 		const char* how = "texture";
 		// the scroller rule: a flame strip is palette-mapped in colour AND alpha and driven by a controller (coal beds and glow
@@ -475,12 +489,14 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 		if (flame && ContainsAny(source + "|" + palette, detection.smallPatterns))
 			a_fire.tooSmall = true;
 		if (!flame) {
-			// a flame-named effect shape on another texture (fxfirewithemberslogs01's Flames02grant06): hidden with the cards
-			const std::string own = Lower(a_geom->name.c_str());
-			if (ContainsAny(own, detection.flameNames) && !ContainsAny(own, detection.ignoreNames) && !ContainsAny(own, { "warp", "smoke", "glow" }))
+			if (flameNamed) {
 				a_fire.extraFlames.emplace_back(a_geom);
+				note("not a card -> hidden with cards");
+			} else
+				note("left");
 			return RE::BSVisit::BSVisitControl::kContinue;
 		}
+		note(how);
 
 		a_fire.cards.emplace_back(a_geom);
 		if (netimmerse_cast<RE::NiParticleSystem*>(a_geom))
@@ -506,6 +522,8 @@ bool VolumetricFire::FindCards(RE::NiAVObject* a_root, Tracked& a_fire, std::str
 			a_found += std::format("{}'{}' {} ({}){}", a_found.empty() ? "" : ", ", a_geom->name.c_str(), source.empty() ? palette : source, how, "");
 		return RE::BSVisit::BSVisitControl::kContinue;
 	});
+	if (const std::string model = a_root ? a_root->name.c_str() : ""; effectsLogged.insert(model).second)
+		logger::info("[VolumetricFire] effect shapes of '{}': {} card(s), {} other flame shape(s) hidden with them; {}", model, a_fire.cards.size(), a_fire.extraFlames.size(), effects);
 	const float n = static_cast<float>(std::max<size_t>(a_fire.cards.size(), 1));
 	a_fire.gain = std::clamp(std::sqrt(std::max(gainSum / n, 0.0f)), 0.5f, 2.0f) * gainOverride;
 	a_fire.speed = (speedCount ? std::clamp(speedSum / speedCount, 0.5f, 2.0f) : 1.0f) * speedOverride;
@@ -1315,22 +1333,28 @@ std::vector<VolumetricFire::Group> VolumetricFire::BuildGroups(const RE::NiPoint
 		Grow(g.lo, g.hi, f->fuel.hi);
 		g.top = std::max(g.top, f->fuel.topZ);
 		g.flameTop = std::max(g.flameTop, f->fuel.flameTop);
+		g.foot = std::min(g.foot, f->fuel.flameFoot);
 		g.how = std::min(g.how, f->fuel.how);  // the best tier any member found
 		f->grouped = true;
 	}
 	for (auto& g : groups) {
 		const float ex = std::max(g.hi.x - g.lo.x, 1.0f), ey = std::max(g.hi.y - g.lo.y, 1.0f);
 		const float width = std::min(ex, ey);
-		const float flameHeight = g.flameTop - g.top;
+		// the flames root in the middle of the fuel pile (they burn among the logs, not on top of them), never below the
+		// original flames' own foot
+		g.base = std::min(0.5f * (g.lo.z + g.top), g.top);
+		if (g.foot < FLT_MAX)
+			g.base = std::max(g.base, std::min(g.foot, g.top));
+		const float flameHeight = g.flameTop - g.base;
 		const float cap = detection.heightCap * width;
 		g.height = std::max(std::min(flameHeight, cap), std::max(detection.minFlameHeight, 1.0f));
 		std::string ids;
 		for (auto& [id, f] : g.members)
 			ids += std::format("{}{:08X} ({})", ids.empty() ? "" : ", ", id, HowName(f->fuel.how));
 		const std::string key = std::format("{:08X}", g.members.front().first);
-		const std::string line = std::format("group {}: {} fire(s) [{}]; fuel {}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), top z {:.0f}; flame top z {:.0f}, flame height {:.0f}, cap {:.0f} ({:.1f} x width {:.0f}); volume {:.0f} x {:.0f} x {:.0f}, bottom z {:.0f}{}{}",
+		const std::string line = std::format("group {}: {} fire(s) [{}]; fuel {}; footprint {:.0f} x {:.0f} at ({:.0f}, {:.0f}), top z {:.0f}; flame top z {:.0f}, flame height {:.0f}, cap {:.0f} ({:.1f} x width {:.0f}); volume {:.0f} x {:.0f} x {:.0f}, flame root z {:.0f} (fuel z {:.0f}..{:.0f}, flame foot {:.0f}){}{}",
 			key, g.members.size(), ids, HowName(g.how), ex, ey, 0.5f * (g.lo.x + g.hi.x), 0.5f * (g.lo.y + g.hi.y), g.top, g.flameTop, flameHeight, cap, detection.heightCap, width,
-			ex, ey, g.height, g.top, flameHeight > cap ? " (capped)" : "", flameHeight < g.height ? " (raised to the minimum)" : "");
+			ex, ey, g.height, g.base, g.lo.z, g.top, g.foot < FLT_MAX ? g.foot : 0.0f, flameHeight > cap ? " (capped)" : "", flameHeight < g.height ? " (raised to the minimum)" : "");
 		// one line per distinct volume: a group whose volume keeps changing logs again (up to 20 times) - the jump check
 		if (auto& count = groupLineCount[key]; count < 20 && groupLogged.insert(line).second) {
 			logger::info("[VolumetricFire] {}{}", line, count ? std::format(" (change {} for this group)", count) : std::string{});
@@ -1343,7 +1367,7 @@ std::vector<VolumetricFire::Group> VolumetricFire::BuildGroups(const RE::NiPoint
 			continue;  // no fire is this big: a bad read (logged above), not a box to draw across the room
 		const float3 fuelColour = g.how <= How::kNeighbourWood ? float3{ 0.1f, 1.0f, 0.1f } : float3{ 1.0f, 0.45f, 0.0f };
 		a_boxes.push_back({ g.lo, { g.hi.x, g.hi.y, std::max(g.hi.z, g.lo.z + 1.0f) }, fuelColour });       // the fuel
-		a_boxes.push_back({ { g.lo.x, g.lo.y, g.top }, { g.hi.x, g.hi.y, g.top + g.height }, float3{ 0.1f, 0.8f, 1.0f } });  // the volume's flames
+		a_boxes.push_back({ { g.lo.x, g.lo.y, g.base }, { g.hi.x, g.hi.y, g.base + g.height }, float3{ 0.1f, 0.8f, 1.0f } });  // the volume's flames
 	}
 	groupsLastFrame = groups.size();
 	return groups;
@@ -1677,7 +1701,7 @@ void VolumetricFire::DrawFires()
 			const float sz = g.height / std::max((kind.flameTop - kind.flameBase) * kind.sizeUnits.z, 1.0f) * sizeScale;
 			Draw d = base;
 			d.size = { kind.sizeUnits.x * sx, kind.sizeUnits.y * sy, kind.sizeUnits.z * sz };
-			d.bottom = { centre.x + kind.originUnits.x * sx, centre.y + kind.originUnits.y * sy, g.top - kind.flameBase * d.size.z + kind.originUnits.z * sz };
+			d.bottom = { centre.x + kind.originUnits.x * sx, centre.y + kind.originUnits.y * sy, g.base - kind.flameBase * d.size.z + kind.originUnits.z * sz };
 			d.yaw = ((key * 2654435761u) >> 31) ? 3.14159265f : 0.0f;  // a half turn keeps the box on the footprint
 			u.draws.push_back(d);
 		} else {
@@ -1695,7 +1719,7 @@ void VolumetricFire::DrawFires()
 				const uint32_t h = (key * 2654435761u) ^ (static_cast<uint32_t>(t + 1) * 40503u);
 				const float zt = sz * (0.85f + 0.15f * static_cast<float>(h % 1000u) / 1000.0f);  // each piece its own height
 				d.size = { kind.sizeUnits.x * s, kind.sizeUnits.y * sy, kind.sizeUnits.z * zt };
-				d.bottom = { c.x, c.y, g.top - kind.flameBase * kind.sizeUnits.z * zt + kind.originUnits.z * zt };
+				d.bottom = { c.x, c.y, g.base - kind.flameBase * kind.sizeUnits.z * zt + kind.originUnits.z * zt };
 				d.yaw = lineYaw + (t % 2 ? 3.14159265f : 0.0f);
 				d.phase = base.phase + 7.3f * static_cast<float>(t);
 				d.gain = 0.85f + 0.25f * static_cast<float>((h / 1000u) % 1000u) / 1000.0f;
