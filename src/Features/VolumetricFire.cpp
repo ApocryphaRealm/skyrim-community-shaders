@@ -825,12 +825,35 @@ namespace
 			const bool full = desc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC);
 			a_out.stride = stride;
 			a_out.full = full;
-			if (a_out.rawPresent && count && count < 65536 && stride >= (full ? 12u : 6u) && !a_out.skinned) {
+			if (a_out.rawPresent && count && count < 65536 && stride >= 6u && !a_out.skinned) {
+				// the declared precision first; when most of its vertices fall outside the model bound, the other one
+				// (AE 1.6.1170, 2026-12-03: every vanilla fire shape declared half at stride 32 and decoded as garbage)
+				const auto& mb = a_geom->GetModelData().modelBound;
+				const float limit = mb.radius > 0.0f ? mb.radius * 1.05f + 1.0f : FLT_MAX;
+				auto outside = [&](const std::vector<float>& a_pos) {
+					std::uint32_t n = 0;
+					for (size_t i = 0; i + 2 < a_pos.size(); i += 3) {
+						const RE::NiPoint3 local{ a_pos[i], a_pos[i + 1], a_pos[i + 2] };
+						if (!std::isfinite(local.x) || !std::isfinite(local.y) || !std::isfinite(local.z) || local.GetDistance(mb.center) > limit)
+							n++;
+					}
+					return n;
+				};
 				pos.resize(static_cast<size_t>(count) * 3);
-				if (CopyPositions(geo.rendererData->rawVertexData, count, stride, full, pos.data()))
+				if (CopyPositions(geo.rendererData->rawVertexData, count, stride, full, pos.data())) {
 					a_out.source = "raw";
-				else
+					const std::uint32_t out = outside(pos);
+					if (out * 10 > count && stride >= (full ? 6u : 12u)) {
+						std::vector<float> other(pos.size());
+						if (CopyPositions(geo.rendererData->rawVertexData, count, stride, !full, other.data()) && outside(other) < out) {
+							pos.swap(other);
+							a_out.full = !full;
+							a_out.source = full ? "raw (as half)" : "raw (as full)";
+						}
+					}
+				} else {
 					pos.clear();
+				}
 			}
 		}
 		if (!pos.empty()) {
@@ -903,7 +926,8 @@ namespace
 			return 0;
 		auto prop = a_geom->GetGeometryRuntimeData().shaderProperty.get();
 		const bool effect = prop && netimmerse_cast<RE::BSEffectShaderProperty*>(prop);
-		if (!effect && ContainsAny(n, a_d.fuelNames))  // wood: lit geometry, never an effect card
+		(void)effect;  // vanilla's burning log (C_log02) is an effect-shader shape: wood by name, whatever the shader
+		if (ContainsAny(n, a_d.fuelNames))  // the fire's own flame cards are skipped by the caller
 			return 1;
 		if (ContainsAny(n, a_d.coalNames))
 			return 2;
@@ -931,7 +955,7 @@ namespace
 			a_out.zs.insert(a_out.zs.end(), s.zs.begin(), s.zs.end());
 			a_out.verts += s.verts;
 			const std::string_view src = s.source;
-			(src == "raw" ? a_out.raw : src == "dynamic" ? a_out.dynamic : a_out.bound)++;
+			(src.starts_with("raw") && src != "raw-bad" ? a_out.raw : src == "dynamic" ? a_out.dynamic : a_out.bound)++;
 			if (src == "raw-bad")
 				a_out.rawBad++;
 			if (!s.rawPresent)
@@ -994,7 +1018,7 @@ void VolumetricFire::ProbeFuel(RE::FormID a_id, Tracked& a_fire)
 			continue;
 		Grow(flo, fhi, s.lo);
 		Grow(flo, fhi, s.hi);
-		(std::string_view(s.source) == "bound" ? cardsBound : cardsRaw)++;
+		(std::string_view(s.source).starts_with("raw") && std::string_view(s.source) != "raw-bad" ? cardsRaw : cardsBound)++;
 	}
 	if (flo.x > fhi.x) {
 		logger::warn("[VolumetricFire] fuel {:08X}: no readable flame card - probe skipped", a_id);
