@@ -56,7 +56,7 @@ struct VolumetricFire : Feature
 		int Quality = 1;                // 0 low, 1 medium, 2 high: the march step
 		int MaxFires = 16;              // the nearest fires drawn
 		float Intensity = 0.19f;        // emission gain (all kinds): the fire's light about vanilla's at the same view
-		float CoreBoost = 0.5f;         // extra emission in the hottest, lowest part of the flames (the hot core); 0 = none
+		float CoreBoost = 1.5f;         // extra emission in the hottest, lowest part of the flames (the hot core); 0 = none
 		float Highlight = 1.5f;         // the brightest a pixel of fire gets (max channel, soft): keeps the core yellow, not white
 		float SizeScale = 0.8f;         // the volume's size against the flame cards it replaces
 		int MaxSmallFires = 32;         // torches / sconces: a separate, cheaper budget
@@ -177,7 +177,8 @@ struct VolumetricFire : Feature
 		std::vector<std::string> fuelExclude = { "rock", "stone", "collision", "flame", "smoke", "glow", "warp", "flash", "splash" };
 		bool fuelProbe = true;          // log each fire's fuel shapes in detail (the fuel and group lines are always logged)
 		bool fuelBoxes = false;         // draw outline boxes (fuel: green / orange, volume: cyan) - a debug view
-		float heightCap = 2.5f;         // the volume no taller than this x the fuel footprint's width
+		float heightCap = 1.2f;         // the volume no taller than this x the fuel footprint's width
+		float flameVisible = 0.6f;      // the visible share of the original flame cards' height (their bounds hold transparent tips)
 		float neighbourReach = 160.0f;  // game units searched around the fire for a neighbour's fuel
 		float mergeGap = 16.0f;         // fires whose fuel footprints overlap or lie this close (XY) ...
 		float mergeTop = 48.0f;         // ... with fuel tops this close (z) are one fire: one volume

@@ -411,6 +411,7 @@ void VolumetricFire::LoadDetection()
 	detection.fuelProbe = ini.GetBoolValue("Fuel", "Probe", detection.fuelProbe);
 	detection.fuelBoxes = ini.GetBoolValue("Fuel", "DebugBoxes", detection.fuelBoxes);
 	detection.heightCap = static_cast<float>(ini.GetDoubleValue("Fuel", "HeightCap", detection.heightCap));
+	detection.flameVisible = std::clamp(static_cast<float>(ini.GetDoubleValue("Fuel", "FlameVisible", detection.flameVisible)), 0.1f, 1.0f);
 	detection.neighbourReach = static_cast<float>(ini.GetDoubleValue("Fuel", "NeighbourReach", detection.neighbourReach));
 	detection.mergeGap = static_cast<float>(ini.GetDoubleValue("Fuel", "MergeGap", detection.mergeGap));
 	detection.mergeTop = static_cast<float>(ini.GetDoubleValue("Fuel", "MergeTop", detection.mergeTop));
@@ -428,8 +429,8 @@ void VolumetricFire::LoadDetection()
 	}
 	logger::info("[VolumetricFire] Detection.ini: {} flame texture patterns, {} ignore patterns, {} overrides, scroller rule {}",
 		detection.flameTextures.size(), detection.ignore.size(), detection.overrides.size(), detection.scrollerRule);
-	logger::info("[VolumetricFire] fuel probe {}, debug boxes {}, height cap {:.2f}, reach {:.0f}, merge gap {:.0f} top {:.0f}; wood names [{}], coal names [{}]",
-		detection.fuelProbe, detection.fuelBoxes, detection.heightCap, detection.neighbourReach, detection.mergeGap, detection.mergeTop,
+	logger::info("[VolumetricFire] fuel probe {}, debug boxes {}, height cap {:.2f}, flame visible {:.2f}, reach {:.0f}, merge gap {:.0f} top {:.0f}; wood names [{}], coal names [{}]",
+		detection.fuelProbe, detection.fuelBoxes, detection.heightCap, detection.flameVisible, detection.neighbourReach, detection.mergeGap, detection.mergeTop,
 		JoinList(detection.fuelNames), JoinList(detection.coalNames));
 }
 
@@ -1345,7 +1346,8 @@ std::vector<VolumetricFire::Group> VolumetricFire::BuildGroups(const RE::NiPoint
 		g.base = std::min(0.5f * (g.lo.z + g.top), g.top);
 		if (g.foot < FLT_MAX)
 			g.base = std::max(g.base, std::min(g.foot, g.top));
-		const float flameHeight = g.flameTop - g.base;
+		// the cards' bounds run past the visible flame (transparent tips): only their visible share is the flame's height
+		const float flameHeight = detection.flameVisible * (g.flameTop - g.base);
 		const float cap = detection.heightCap * width;
 		g.height = std::max(std::min(flameHeight, cap), std::max(detection.minFlameHeight, 1.0f));
 		std::string ids;
