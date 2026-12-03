@@ -921,17 +921,26 @@ namespace
 	{
 		if (!a_geom || netimmerse_cast<RE::NiParticleSystem*>(a_geom))
 			return 0;
+		// vanilla's burning log (C_log02) is an effect-shader shape: wood by name, whatever the shader (the fire's own flame
+		// cards are skipped by the caller). A merged shape carries every source name, "BurningWood:1 - L1_RocksBottomLog:1"
+		// (campfire01burning): each part is judged on its own, so a rock part does not hide the wood beside it
 		const std::string n = Lower(a_geom->name.c_str());
-		if (n.empty() || ContainsAny(n, a_d.fuelExclude))
-			return 0;
-		auto prop = a_geom->GetGeometryRuntimeData().shaderProperty.get();
-		const bool effect = prop && netimmerse_cast<RE::BSEffectShaderProperty*>(prop);
-		(void)effect;  // vanilla's burning log (C_log02) is an effect-shader shape: wood by name, whatever the shader
-		if (ContainsAny(n, a_d.fuelNames))  // the fire's own flame cards are skipped by the caller
-			return 1;
-		if (ContainsAny(n, a_d.coalNames))
-			return 2;
-		return 0;
+		int best = 0;
+		size_t start = 0;
+		while (start <= n.size()) {
+			size_t end = n.find(" - ", start);
+			if (end == std::string::npos)
+				end = n.size();
+			const std::string part = n.substr(start, end - start);
+			if (!part.empty() && !ContainsAny(part, a_d.fuelExclude)) {
+				if (ContainsAny(part, a_d.fuelNames))
+					return 1;
+				if (ContainsAny(part, a_d.coalNames))
+					best = 2;
+			}
+			start = end + 3;
+		}
+		return best;
 	}
 
 	void ScanFuel(RE::NiAVObject* a_root, int a_tier, const VolumetricFire::Detection& a_d, FuelScan& a_out, const std::vector<RE::NiAVObject*>* a_skip = nullptr)
