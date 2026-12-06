@@ -405,6 +405,7 @@ struct VolumetricFire : Feature
 	double fireCheckMaxUs = 0.0;
 	int fireCheckLines = 0;
 	int fireCheckFlagLines = 0;
+	uint32_t fireCheckLockBusy = 0;  // frames that left a cell because another thread held its reference lock
 	static const char* SourceName(Source a_source);
 	struct Incoming
 	{

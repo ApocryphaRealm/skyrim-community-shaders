@@ -2588,6 +2588,30 @@ void VolumetricFire::SkipCheck(RE::FormID a_id)
 		checkSkip[a_id] = root;
 }
 
+// takes the cell's reference lock only if no other thread holds it (BSSpinLock is recursive: ForEachReference then takes it
+// again on this thread without waiting). BSSpinLock has no try-lock, so its two fields are read through a mirror of its layout
+static bool TryLockCellReferences(RE::TESObjectCELL* a_cell)
+{
+	struct SpinLockFields
+	{
+		volatile std::uint32_t owningThread;
+		volatile std::uint32_t lockCount;
+	};
+	static_assert(sizeof(SpinLockFields) == sizeof(RE::BSSpinLock));
+	auto& lock = a_cell->GetRuntimeData().spinLock;
+	auto* fields = reinterpret_cast<SpinLockFields*>(&lock);
+	const auto me = static_cast<std::uint32_t>(GetCurrentThreadId());
+	if (fields->owningThread == me) {
+		lock.Lock();
+		return true;
+	}
+	if (InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&fields->lockCount), 1, 0) != 0)
+		return false;
+	fields->owningThread = me;
+	_mm_sfence();
+	return true;
+}
+
 void VolumetricFire::FireCheck()
 {
 	auto tes = RE::TES::GetSingleton();
@@ -2626,6 +2650,13 @@ void VolumetricFire::FireCheck()
 			fireCheckCell = a_cell;
 			fireCheckRef = 0;
 		}
+		// never wait for the cell's reference lock: while another thread holds it (a load adding references) the cell is
+		// left for the next frame - a contended BSSpinLock would spin or sleep this thread (round 9g: 194 us before the first
+		// reference)
+		if (!TryLockCellReferences(a_cell)) {
+			fireCheckLockBusy++;
+			return false;
+		}
 		const uint32_t from = fireCheckRef;
 		uint32_t index = 0;
 		bool finished = true;
@@ -2651,6 +2682,7 @@ void VolumetricFire::FireCheck()
 			consider(a_ref);
 			return RE::BSContainer::ForEachResult::kContinue;
 		});
+		a_cell->GetRuntimeData().spinLock.Unlock();
 		if (finished)
 			fireCheckRef = 0;
 		return finished;
@@ -2676,7 +2708,7 @@ void VolumetricFire::FireCheck()
 	if (runningUs > fireCheckMaxUs * 1.25 && runningUs > 50.0 && fireCheckLines < 10) {
 		fireCheckMaxUs = runningUs;
 		fireCheckLines++;
-		logger::info("[VolumetricFire] fire check: {:.0f} us running in one frame (the longest so far; {:.0f} us on the clock, {:.0f} us before the first reference)", runningUs, us, waitUs);
+		logger::info("[VolumetricFire] fire check: {:.0f} us running in one frame (the longest so far; {:.0f} us on the clock, {:.0f} us before the first reference; {} frame(s) so far left a cell whose lock was held)", runningUs, us, waitUs, fireCheckLockBusy);
 	}
 	// a long wait for the cell's lock, or a frame far past anything seen, is logged whenever it happens (not only as a new longest)
 	if ((waitUs > 200.0 || us > 500.0) && fireCheckFlagLines < 10) {
